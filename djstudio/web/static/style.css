@@ -519,7 +519,7 @@ canvas.live-wave.l5-wave { height: 68px; }
 .l5-ch .ks { display: none; } /* dB 那一行省掉：钟点位已经说了（7 点 = 切） */
 .l5-ch .fader-row { gap: 4px; margin-top: 2px; flex: none; }
 .l5-ch .fader { width: 14px; flex: none; } /* 定宽：底下的读数从「10」变成「7.5」时推子不左右挪（字宽出去的部分两边匀着露） */
-.l5-ch .fader .kv { white-space: nowrap; }
+.l5-ch .fader .kv { white-space: nowrap; align-self: flex-end; } /* 靠推子的右边对齐、往左露：「4.3」这种三个字的读数不会被通道的右边切掉半个字 */
 .l5-ch .fader-track, .l5-ch .vu, .l5-mixer .master .vu, .l5-mixer .vu-scale { height: 200px; }
 .l5-ch .vu span, .l5-mixer .master .vu span { width: 9px; }
 .l5-ch .fader-cap { width: 22px; left: -7px; }
@@ -581,3 +581,74 @@ canvas.live-wave.l5-wave { height: 68px; }
 .pick5 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 .export5 { margin-top: 8px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 13px; word-break: break-all; }
 .up-err { white-space: pre-wrap; }
+
+/* ------------------------------------------------------------ 两屏：演出画面分到两个窗口（live5.js 的 setScreen，窗口的开关在 app.js）
+   主屏（.scr-main）= Set 安排图 + EQ / 效果，旋钮、效果的带子、文字提示放大；第二屏（.scr-second）= 其余的。一屏时这些规则都不生效 */
+.l5-split { white-space: nowrap; }
+.l5-lgrid { position: relative; }
+.l5-says { display: none; }
+.l5-g-sayk { background: #0f1218; }
+/* 主屏：整首曲子、滚动波形、接下来的动作在第二屏 */
+.live5.scr-main > .l5-ov, .live5.scr-main > .live-decks, .live5.scr-main .l5-next { display: none; }
+.live5.scr-main > .l5-logic { display: none; } /* 场景的思路：窗口够高才放（live5.js 的 mainFit），放不下只在第二屏 */
+.live5.scr-main.hint-logic > .l5-logic { display: flex; }
+.live5.scr-main .l5-lrow { height: 26px; font-size: 17px; }
+.live5.scr-main .l5-lk, .live5.scr-main .l5-lv2 b { font-size: 14px; }
+.live5.scr-main .l5-horow { height: 28px; }
+.live5.scr-main .l5-ho { font-size: 17px; }
+.live5.scr-main .l5-horow .l5-kind { font-size: 13px; }
+/* 调音台整个放大（旋钮、推子、读数、亮着的效果）：倍数跟着窗口的高走，最多 1.5 倍 */
+.live5.scr-main .l5-midleft { zoom: var(--l5-mz, 1); }
+/* 曲线：左边的行头加宽，图例、读数、声部名、组头的字加大 */
+.live5.scr-main .l5-lgrid { grid-template-columns: 228px minmax(0, 1fr); }
+.live5.scr-main .l5-g { font-size: 13.5px; }
+.live5.scr-main .l5-g-head { font-size: 16px; }
+.live5.scr-main .l5-lwho { font-size: 13px; }
+.live5.scr-main .l5-gkeys { width: 142px; }
+.live5.scr-main .l5-key { height: var(--l5-kh, 19px); font-size: min(13.5px, calc(var(--l5-kh, 19px) - 4px)); gap: 6px; }
+.live5.scr-main .l5-kn { width: 46px; }
+.live5.scr-main .l5-kv { font-size: min(13.5px, calc(var(--l5-kh, 19px) - 4px)); }
+.live5.scr-main .l5-g-param .l5-key { width: 142px; height: 19px; font-size: 13.5px; }
+.live5.scr-main .l5-gsrc, .live5.scr-main .l5-gel { left: 148px; }
+.live5.scr-main .l5-gel { font-size: var(--l5-eh, 12.5px); }
+.live5.scr-main .l5-fxkey { font-size: 12px; }
+.live5.scr-main .l5-lanes .tl-head b { font-size: 17px; }
+/* 每台 Deck 的「正在 / 下一步」：一行大字，横跨行头和图，压在它那一组的组头下面（底是透明的：小节线、游标照样看得见） */
+.live5.scr-main .l5-says { display: block; position: absolute; left: 0; right: 0; top: 0; height: 0; }
+.l5-say { position: absolute; left: 0; right: 0; box-sizing: border-box; display: flex; align-items: center; gap: 22px; padding: 0 10px 0 8px;
+  border-left: 4px solid var(--dim); font-size: 16px; white-space: nowrap; overflow: hidden; text-shadow: 0 0 4px #0b0d11, 0 0 2px #0b0d11; }
+.l5-say.d1 { border-left-color: var(--d1); } .l5-say.d2 { border-left-color: var(--d2); } .l5-say.d3 { border-left-color: var(--d3); } .l5-say.d4 { border-left-color: var(--d4); }
+.l5-say .l5-dseg { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.l5-say .l5-dk { font-size: 13px; line-height: 20px; padding: 0 7px; margin-right: 9px; text-shadow: none; background: #0f1218; }
+.l5-say .l5-dwhen { font-size: 15px; min-width: 12.5em; }
+/* 第二屏：左边一列是整首曲子、场景的思路、滚动波形，右边一列是接下来的动作；Set 安排图、调音台、曲线在主屏 */
+.live5.scr-second { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 8px 10px; align-items: start; }
+.live5.scr-second > .l5-head { grid-column: 1 / -1; }
+.live5.scr-second .l5-arr { display: none; }
+.live5.scr-second > .l5-ov, .live5.scr-second > .l5-logic, .live5.scr-second > .live-decks { grid-column: 1; }
+.live5.scr-second > .l5-mid, .live5.scr-second .l5-midleft { display: contents; }
+.live5.scr-second .l5-mixer, .live5.scr-second .l5-lanes { display: none; }
+.live5.scr-second .l5-next { grid-column: 2; grid-row: 2 / span 3; position: sticky; top: 8px; display: flex; flex-direction: column; overflow: hidden;
+  min-height: 300px; height: calc(100vh - 96px); }
+.live5.scr-second .l5-next .l5-acts { max-height: none; flex: 1 1 0; min-height: 0; }
+.live5.scr-second .l5-next .l5-act { font-size: 13px; }
+/* 第二屏上的文字提示（场景的思路、每台 Deck 的「正在 / 下一步」）也大一号 */
+.live5.scr-second .l5-lrow { height: 24px; font-size: 16px; }
+.live5.scr-second .l5-lk, .live5.scr-second .l5-lv2 b { font-size: 13px; }
+.live5.scr-second .l5-doing { height: 24px; font-size: 15px; }
+.live5.scr-second .l5-dwhen { font-size: 14px; }
+.live5.scr-second .l5-ho { font-size: 16px; }
+.live5.scr-second .l5-horow { height: 26px; }
+@media (max-width: 1100px) {
+  .live5.scr-second { grid-template-columns: minmax(0, 1fr); }
+  .live5.scr-second .l5-next { grid-column: 1; grid-row: auto; position: static; height: 320px; }
+}
+/* 两屏时页面本身：顶上的导航条收起来（地方留给图）；运行日志在第二屏，停止 / Hot Cue 表那一条在主屏 */
+body.scr-main header.top, body.scr-second header.top { display: none; }
+body.scr-main main, body.scr-second main { padding: 8px 10px 10px; }
+body.scr-main .job-log, body.scr-second .home-live-bar { display: none; }
+body.scr-main .home-live-bar.v5 { display: none; } /* 主屏：「停止 / 继续」挪进演出画面顶上那一行（live5.setTools），这一条让出来 */
+.l5-xtools { display: inline-flex; gap: 6px; align-items: center; }
+.l5-xtools:empty { display: none; }
+.screen2-idle { margin: 18vh auto 0; max-width: 34em; text-align: center; color: var(--dim); line-height: 1.9; }
+.screen2-idle b { display: block; font-size: 18px; color: var(--text); margin-bottom: 6px; }

@@ -44,6 +44,16 @@ const LINE = { w: 4.5, edge: 8.5, thin: 3.5, dash: [11, 6] }; // 旋钮线的粗
 // 蓝、绿是 LOW、MID 的线，紫是 Filter：琥珀和这几条线都不撞
 const CELL_RGB = "224,160,44";
 const STIPPLE = { tile: 4, dot: 1, rgba: "rgba(226,231,240,.46)" }; // 麻点：原曲里有这个声部、现在被切掉了（4 像素见方里对角两个 1 像素的点）
+// 曲线各行的尺寸。一屏时（LN_ALL）和以前一样；两屏时的主屏（LN_MAIN）：标尺、组头、效果的带子加高，带子上的字加大，
+// 格子可以长到更高，每台在这一页上有片段的 Deck 多一行「正在 / 下一步」（say；放不下就不要这一行，见 mainFit）
+export const LN_ALL = { ...LN, say: 0, fxFont: 11, rulerFont: 10, rowMax: GR.max };
+// 主屏上格子的高跟着窗口走：最高 rowMax；这一页展开的 Deck 多、放不下时可以压到 rowFloor（宁可压扁也要一眼看全，不滚动）；
+// 压到 rowSay 以下就先把「正在 / 下一步」那几行让出来。这一页上没有片段的 Deck 组头只留一条细的（headOff）
+export const LN_MAIN = { ...LN, ruler: 24, head: 27, headOff: 20, band: 23, say: 30, fxFont: 13, rulerFont: 12, rowMax: 44, rowFloor: 7, rowSay: 11 };
+const MIXER_H = 428; // 调音台本来的高（style.css：.l5-midleft > .l5-mixer）
+const MIXER_ZOOM_MAX = 1.7; // 两屏时主屏上的调音台最多放大到几倍（旋钮、推子、字一起）
+const MIXER_SHARE = 0.36; // ……并且最多占窗口这么宽（剩下的给曲线）
+const MAIN_PAD = 26; // 主屏：曲线那块面板的下边 + 页面的下边
 const KEY_PARAMS = ["hi", "mid", "lo", "vol"]; // 叠在格子上的四条线（左边图例从上到下的顺序）
 // 效果的带子按怎么接进去分三种颜色（左边组头里有图例）：发送（Echo / Delay / Reverb）、处理（插在通道 / 组 / 总输出上的）、采样
 const FXC = { send: { rgb: "240,192,80", ink: "#f6dfa2", zh: "发送" }, proc: { rgb: "238,134,198", ink: "#f8cfe8", zh: "处理" }, sample: { rgb: "79,209,197", ink: "#c2f1ec", zh: "采样" } };
@@ -353,6 +363,46 @@ export function pageSection(chart, beat, mode = "scene") {
 // 曲线一页一页地看：第 beat 拍落在哪一页（返回这一页左边是第几拍）。一页 span 拍，游标只在前 (1 - PAGE_AHEAD) 里走，
 // 走到最后那一截就翻页，新的一页从游标这里开始——所以一页里的线不动，后面至少 PAGE_AHEAD 页要做的事一直看得到。
 // base = 从哪一拍开始数页（全场 = 0；按场景看而场景比一页长 = 场景的开头）
+// 两屏时主屏上放不放得下文字提示。avail：不放「场景的思路」那一条时，曲线那张图能有多高；logicH：那一条要占多高；
+// needBusy：图上带着每台 Deck 的「正在 / 下一步」、三台 Deck 展开（格子压到还看得清的高）最少要多高；needEasy：两台展开、格子不压时。
+// 先保 EQ 图，再保「正在 / 下一步」，最后才是场景的思路：忙的页上也都放得下，三样都放；
+// 只在松的页上放得下，放「正在 / 下一步」（忙的页上这一行自己让出来）；再不够，文字提示只在第二屏上看。返回 { logic, says, h：图铺多高 }
+export function mainFit(avail, logicH, needBusy, needEasy) {
+  if (avail - logicH >= Math.max(needBusy, needEasy)) return { logic: true, says: true, h: avail - logicH };
+  if (avail >= needEasy) return { logic: false, says: true, h: avail };
+  return { logic: false, says: false, h: Math.max(0, avail) };
+}
+
+// 曲线的行从上到下排一遍。decks：用到的 Deck；packs：每台 Deck（0 = 进主输出的）的效果错开了几层（{ items, n }）；nEl：元素表里几个声部（0 = 没写元素表）；
+// L：各行的尺寸（LN_ALL / LN_MAIN）；on：这一页上有片段的 Deck（格子图：别的只留组头）；rh：格子一行多高；sayH：「正在 / 下一步」那一行多高（0 = 不要）；
+// thin(d)：这台不在这一页上的 Deck 组头能不能只留一条细的（主屏）。返回 { rows, y：排到多高, full：每台都展开、格子最矮时多高, rowMin, body }
+export function layRows(decks, packs, nEl, L, on, rh, sayH, thin) {
+  const rowMin = nEl ? Math.max(GR.row, Math.ceil((KEY_PARAMS.length * GR.key) / nEl)) : GR.row; // 声部少的谱：格子高一点，左边图例的四行要放得下
+  const body = GR.src + nEl * rowMin + 2 + L.gap + GR.filter + L.gap; // 一台 Deck 展开时组头下面占多高（格子最矮时）
+  let y = L.ruler + L.gap, full = y;
+  const rows = [{ kind: "ruler", y: 0, h: L.ruler }];
+  for (const d of [...decks, 0]) {
+    const fx = packs.get(d);
+    if (!d && !fx.items.length) continue;
+    if (rows.length > 1) { y += L.group; full += L.group; }
+    const off = !!d && nEl > 0 && !on.has(d); // 这一页没有它的片段：只留组头
+    const hh = off && thin && thin(d) ? L.headOff : Math.max(L.head, 4 + fx.n * L.band);
+    rows.push({ kind: "head", deck: d, y, h: hh, fx });
+    y += hh + L.gap;
+    full += hh + L.gap + (d && nEl ? body : 0);
+    if (!d || off) continue;
+    if (sayH) { rows.push({ kind: "say", deck: d, y, h: sayH }); y += sayH + L.gap; }
+    if (nEl) {
+      const gh = GR.src + nEl * rh + 2;
+      rows.push({ kind: "grid", deck: d, y, h: gh, rh });
+      y += gh + L.gap;
+      rows.push({ kind: "param", deck: d, param: "filter", y, h: GR.filter });
+      y += GR.filter + L.gap;
+    } else for (const p of LANE_PARAMS) { rows.push({ kind: "param", deck: d, param: p, y, h: L.row }); y += L.row + L.gap; }
+  }
+  return { rows, y, full, rowMin, body };
+}
+
 export function pageStart(beat, span, base = 0) {
   const step = span * (1 - PAGE_AHEAD);
   return base + Math.floor(Math.max(0, beat - base) / step + 1e-9) * step;
@@ -424,6 +474,12 @@ export class Live5View {
     this.localValue = {}; // 刚拖到的值（引擎报回来之前旋钮先照它画）
     this.returning = {};
     this.showPast = false;
+    this.onScreen = opts.onScreen || null; // 「分两屏 / 合成一屏」按钮：开窗口、关窗口由外面（app.js）管
+    this.screen = "all"; // 这个窗口显示哪一部分：all = 一屏全在这；main = 两屏时的主屏；second = 第二屏
+    this.ln = LN_ALL;
+    this.fitH = 0; // 主屏：曲线那张图铺多高（跟着窗口的高）
+    this.saysOn = false; // 主屏：曲线里要不要每台 Deck 的「正在 / 下一步」那一行
+    this.mz = 1;
     this._frame = this._frame.bind(this);
     this._build();
     this._ro = new ResizeObserver(() => this._resize());
@@ -432,6 +488,8 @@ export class Live5View {
     this._onKey = (ev) => { if (ev.key === "Escape") this._closeBubble(); };
     document.addEventListener("pointerdown", this._onDocDown);
     document.addEventListener("keydown", this._onKey);
+    this._onWin = () => { if (this.screen === "main") this._resize(true); }; // 主屏的版面跟着窗口的高走
+    window.addEventListener("resize", this._onWin);
   }
 
   destroy() {
@@ -440,6 +498,7 @@ export class Live5View {
     this._ro.disconnect();
     document.removeEventListener("pointerdown", this._onDocDown);
     document.removeEventListener("keydown", this._onKey);
+    window.removeEventListener("resize", this._onWin);
     for (const p of Object.values(this.pending)) clearTimeout(p.timer);
     this.root.innerHTML = "";
     this.root.classList.remove("live5", "live");
@@ -473,10 +532,13 @@ export class Live5View {
     this.stageEl = el("span", { class: "l5-stage" });
     this.pauseBtn = el("button", { class: "l5-pause", onclick: () => this._pauseResume() }, "⏸ 暂停");
     this.jumpBtn = el("button", { class: "l5-jump", onclick: () => this._askSeek(null, this.jumpBtn, true) }, "跳转…");
+    // 分两屏：这个窗口只留 Set 安排图和 EQ / 效果（放大），其余的开到第二个窗口（拖到另一台显示器上）；再按一下合回一屏
+    this.splitBtn = el("button", { class: "l5-split" + (this.onScreen ? "" : " hidden"), onclick: () => this.onScreen && this.onScreen(this.screen === "all" ? "split" : "merge") });
     this.lateEl = el("span", { class: "l5-late hidden" });
+    this.toolsEl = el("span", { class: "l5-xtools" }); // 外面放进来的按钮（setTools）：两屏时主屏上的「停止 / 继续」挪到这一行，省一条的高
     // 整套 set 的安排（一张小图）+ 主要的交接（一行字，定高、不换行：字变长变短画面不跟着跳）
     put(R, el("div", { class: "panel l5-head" },
-      el("div", { class: "l5-row l5-toprow" }, posBox, timeBox, bpmBox, sceneBox, this.stageEl, this.lateEl, this.pauseBtn, this.jumpBtn),
+      el("div", { class: "l5-row l5-toprow" }, posBox, timeBox, bpmBox, sceneBox, this.stageEl, this.lateEl, this.toolsEl, this.pauseBtn, this.jumpBtn, this.splitBtn),
       this.arrEl = el("div", { class: "l5-arr" },
         this.arr = el("canvas", { class: "l5-arrc", role: "img", "aria-label": "整套 set 的安排：场景、主要的交接和每台 Deck 的片段。鼠标放上去看那一段的说明，点一下从那里放" }),
         this.atip = el("div", { class: "l5-tip l5-atip hidden" })),
@@ -510,14 +572,15 @@ export class Live5View {
     this.lcanvas = el("canvas", { class: "l5-canvas l5-lcanvas", role: "img", "aria-label": "每台 Deck 的 EQ、Filter、推子曲线（谱上写的），只显示正在放的那一页。点一下从那一小节放" });
     this.ltip = el("div", { class: "l5-tip hidden" });
     this.lplot = el("div", { class: "l5-plot" }, this.lcanvas, this.ltip);
-    const lanes = el("div", { class: "timeline-live l5-lanes" },
+    this.saysEl = el("div", { class: "l5-says" }); // 主屏：每台 Deck 的「正在 / 下一步」，一行压在曲线里它那一组的组头下面
+    const lanes = this.lanesEl = el("div", { class: "timeline-live l5-lanes" },
       el("div", { class: "tl-head" }, el("b", {}, "EQ / Filter / 推子"),
         this.lnLegend = el("span", { class: "l5-lnlegend hidden" },
           el("span", {}, el("i", { class: "cell on" }), "亮 = 听得到"), el("span", {}, el("i", { class: "cell cut" }), "麻点 = 被切掉"),
           el("span", {}, el("i", { class: "cell low" }), "矮 = 原曲里弱")),
         this.lnHint = el("span", { class: "dim l5-lnhint" }, ""),
         el("span", { class: "grow" }), tools, this.lnWhere),
-      el("div", { class: "l5-grid l5-lgrid" }, this.lgutter, this.lplot));
+      this.lgridEl = el("div", { class: "l5-grid l5-lgrid" }, this.lgutter, this.lplot, this.saysEl));
     // 左边一列：调音台（实际的旋钮、推子、电平，拖动 = 接管），底下是接下来的动作和回执（补齐到和曲线一样高）。
     // 这一列定宽（跟着有几台 Deck 走，在 _buildDecks 里定）：字多字少不把曲线挤窄
     this.mixerEl = el("div", { class: "mixer l5-mixer", title: "旋钮 / 推子 / 电平都是从引擎读回的实际值。拖旋钮 / 推子 = 手动接管（只有它不再跟谱）；双击 = 下一拍回谱" });
@@ -543,6 +606,7 @@ export class Live5View {
       else this._askSeek(beat, { el: this.arr, x, y });
     });
     this._syncTools();
+    this._syncSplit();
   }
 
   // 用到哪几台 Deck，就摆哪几台：滚动波形、调音台的通道
@@ -668,6 +732,10 @@ export class Live5View {
       if (r.kind === "ruler") put(cell, el("span", { class: "dim" }, "全场小节"));
       else if (r.kind === "grid") { // 格子图：左边一列是四条线的图例，右边一列是声部名（最上面一条 = 原曲的小节号），名字后面一盏小灯
         const lamps = (this.gLamp[r.deck] = []);
+        if (this.screen === "main") { // 主屏：字跟着格子的高走（格子高了字大，压扁了字小）
+          cell.style.setProperty("--l5-kh", `${clamp(Math.floor((r.h - GR.src - 4) / KEY_PARAMS.length), 12, 20)}px`);
+          cell.style.setProperty("--l5-eh", `${clamp(r.rh - 1, 7, 13.5)}px`);
+        }
         put(cell, el("div", { class: "l5-gkeys", style: `top:${GR.src}px;height:${r.h - GR.src - 2}px` }, KEY_PARAMS.map((p) => key(r.deck, p))),
           el("span", { class: "l5-gsrc", style: `top:0;height:${GR.src}px` }, "原曲小节"),
           this.elemRows.map((e, i) => {
@@ -676,6 +744,7 @@ export class Live5View {
             return el("span", { class: "l5-gel", style: `top:${GR.src + i * r.rh}px;height:${r.rh}px` }, e.name, lamp);
           }));
       }
+      else if (r.kind === "say") cell.classList.add("l5-g-sayk"); // 「正在 / 下一步」那一行：字横跨行头和图（在 saysEl 里），这里空着
       else if (r.kind === "head") { // 组头：这一行画的是效果的带子——用到哪几种，后面各给一个色块
         const o = { who: el("span", { class: "l5-lwho" }) };
         const cats = new Set(r.fx.items.map((i) => fxCat(i.f)));
@@ -691,6 +760,19 @@ export class Live5View {
       put(L, cell);
     }
     L.style.height = `${this.lnH}px`;
+    // 主屏：每台 Deck 的「正在 / 下一步」（字和播放区每台 Deck 信息条上的是同一句，这里放大）
+    this.saysEl.innerHTML = "";
+    this.say = {};
+    for (const r of this.lnRows) {
+      if (r.kind !== "say") continue;
+      const o = { now: el("span", { class: "l5-dtxt" }), next: el("span", { class: "l5-dtxt" }), nextWhen: el("b", { class: "l5-dwhen" }) };
+      o.nowBox = el("span", { class: "l5-dseg" }, el("span", { class: "l5-dk" }, "正在"), o.now);
+      o.nextBox = el("span", { class: "l5-dseg" }, el("span", { class: "l5-dk" }, "下一步"), o.nextWhen, o.next);
+      o.root = el("div", { class: `l5-say d${r.deck}`, style: `top:${r.y}px;height:${r.h}px` }, o.nowBox, o.nextBox);
+      this.say[r.deck] = o;
+      put(this.saysEl, o.root);
+    }
+    for (const d of this.decks) if (this.dp && this.dp[d]) this.dp[d]._doSig = null; // 字下一帧重新写一遍（新搭的那几行还是空的）
     this._eqAt = 0; // 读数、小灯下一帧就写
   }
 
@@ -747,6 +829,7 @@ export class Live5View {
     for (const c of this.chart.clips) this._wave(c);
     this.assets = Object.fromEntries((this.chart.assets || []).map((a) => [a.id, a])); // 整首多长、打击垫 1–8 在哪
     this._buildDecks();
+    if (this.screen === "main" && this.W) this._fitMain(); // 换了谱：用几台 Deck、效果几层都可能变了，主屏的版面重新量
     this._relayout();
     this._renderState();
     this._kick(true);
@@ -817,11 +900,98 @@ export class Live5View {
 
   // ---------------------------------------------------------------- 尺寸、缩放、滚动
 
-  _resize() {
-    const w = Math.floor(this.lplot.clientWidth);
-    if (!w || w === this.W) { this._kick(true); return; }
+  _resize(force = false) {
+    // 第二屏上没有曲线那张图（它在主屏）：给一个宽，翻页、状态照常算，只是不画
+    const w = this.screen === "second" ? 1000 : Math.floor(this.lplot.clientWidth);
+    if (this.screen === "main" && this.chart && w && this._fitMain()) force = true;
+    if (!w || (w === this.W && !force)) { this._kick(true); return; }
     this.W = w;
     if (this.chart) { this._relayout(); this._kick(true); }
+  }
+
+  // 这个窗口显示哪一部分：all = 一屏；main = 两屏时的主屏（Set 安排图 + EQ / 效果，放大）；second = 第二屏（其余的）。
+  // 两个窗口各连各的服务器，画的是同一份状态；哪些块在哪个窗口里显示由 style.css 的 .scr-main / .scr-second 定
+  setScreen(mode) {
+    mode = mode === "main" || mode === "second" ? mode : "all";
+    if (mode === this.screen) return;
+    this.screen = mode;
+    const R = this.root;
+    R.classList.toggle("scr-main", mode === "main");
+    R.classList.toggle("scr-second", mode === "second");
+    if (mode !== "main") {
+      R.classList.remove("hint-logic");
+      R.style.removeProperty("--l5-mz");
+      this.fitH = 0; this.saysOn = false; this.mz = 1;
+    }
+    this._syncSplit();
+    this._closeBubble();
+    this.W = 0; // 版面换了：重新量、重新排
+    this._resize(true);
+    this._kick(true);
+  }
+
+  // 顶上那一行里放外面给的按钮（没有 = 清空）
+  setTools(nodes) {
+    this.toolsEl.replaceChildren(...(nodes || []).filter(Boolean));
+  }
+
+  _syncSplit() {
+    const one = this.screen === "all";
+    setText(this.splitBtn, one ? "⧉ 分两屏" : "⧉ 合成一屏");
+    this.splitBtn.title = one ? "把演出画面分到两个窗口：这个窗口留 Set 安排图和 EQ / 效果（旋钮、字都放大），整首曲子、滚动波形、接下来的动作开到第二个窗口——把它拖到另一台显示器上"
+      : "把第二个窗口关掉，全部回到这一个窗口里";
+  }
+
+  // 落在每台 Deck 上的效果错开几层（组头那一行多高跟着它）：换谱时算一次
+  _fxPacks() {
+    if (this._packs && this._packs.chart === this.chart) return this._packs.by;
+    const by = new Map();
+    for (const d of [...this.decks, 0]) {
+      const list = (this.chart.fx || []).filter((f) => (d ? (f.decks || []).includes(d) : !(f.decks || []).length));
+      const ends = [], items = [];
+      for (const f of [...list].sort((a, b) => a.start - b.start)) { // 重叠的效果错开几层
+        const end = f.end + (f.tail || 0);
+        let lane = ends.findIndex((e) => e <= f.start + 1e-6);
+        if (lane < 0) lane = ends.length;
+        ends[lane] = end;
+        items.push({ f, lane });
+      }
+      by.set(d, { items, n: Math.max(1, ends.length) });
+    }
+    this._packs = { chart: this.chart, by };
+    return by;
+  }
+
+  _layRows(L, on, rh, sayH, thin) {
+    return layRows(this.decks, this._fxPacks(), (this.chart.elements || []).length, L, on, rh, sayH, thin);
+  }
+
+  // 主屏：曲线那张图带着「正在 / 下一步」时最少要多高——n 台 Deck 展开（没写元素表的谱：每台都展开）、格子一行 rh 高，别的只留细的组头
+  _plotNeed(n, rh) {
+    const nEl = (this.chart.elements || []).length;
+    const on = new Set(nEl ? this.decks.slice(0, n) : this.decks);
+    const probe = this._layRows(LN_MAIN, on, 0, LN_MAIN.say, () => true);
+    return probe.y + on.size * nEl * Math.max(rh, nEl ? 0 : probe.rowMin);
+  }
+
+  // 主屏的版面跟着窗口的高走：曲线那张图铺到窗口底；文字提示放不放得下（mainFit）；调音台放大到和曲线那一块一样高。
+  // 只在窗口大小变了 / 换了谱 / 换了模式时算，放的时候版面不动。有变化返回 true（要重新排）
+  _fitMain() {
+    const R = this.root, had = R.classList.contains("hint-logic");
+    R.classList.add("hint-logic"); // 量的时候当「场景的思路」那一条在：它在曲线上面，在不在直接决定曲线从哪开始
+    const top = this.lgridEl.getBoundingClientRect().top + window.scrollY;
+    const logicH = this.logicEl.offsetHeight + 8;
+    const headH = top - this.lanesEl.getBoundingClientRect().top - window.scrollY; // 曲线那块面板的标题栏
+    if (!had) R.classList.remove("hint-logic");
+    const f = mainFit(window.innerHeight - (top - logicH) - MAIN_PAD, logicH, this._plotNeed(3, LN_MAIN.rowSay), this._plotNeed(2, GR.row));
+    const h = Math.round(f.h);
+    const wide = (MIXER_SHARE * R.clientWidth) / (parseFloat(this.midLeft.style.width) || 380); // 调音台本来多宽：_buildDecks 里按几台 Deck 定的
+    const mz = Math.round(clamp(Math.min((h + headH + 12) / MIXER_H, wide), 1, MIXER_ZOOM_MAX) * 100) / 100;
+    const changed = h !== this.fitH || f.says !== this.saysOn || f.logic !== had || mz !== this.mz;
+    this.fitH = h; this.saysOn = f.says; this.mz = mz;
+    R.classList.toggle("hint-logic", f.logic);
+    R.style.setProperty("--l5-mz", String(mz));
+    return changed;
   }
 
   // 「整个场景」「整个交接」：这一页显示的那一段（游标所在的那一段 + 前面带的几小节；快到下一段了就是下一段的页）。别的档 = null
@@ -839,49 +1009,30 @@ export class Live5View {
     this.ppb = Math.max(MIN_BAR_PX / BEATS, this.W / this._span());
     this.elemRows = this.chart.elements || []; // 这套谱里出现过的声部（谱上的元素表）：格子图的行
     // 曲线的行：每台 Deck 一组（组头那一行画落在这台 Deck 上的效果），最后是进主输出的（采样、总输出的效果）
-    const fxOf = (d) => (this.chart.fx || []).filter((f) => (d ? (f.decks || []).includes(d) : !(f.decks || []).length));
-    const pack = (list) => { // 重叠的效果错开几层
-      const ends = [];
-      const out = [];
-      for (const f of [...list].sort((a, b) => a.start - b.start)) {
-        const end = f.end + (f.tail || 0);
-        let lane = ends.findIndex((e) => e <= f.start + 1e-6);
-        if (lane < 0) lane = ends.length;
-        ends[lane] = end;
-        out.push({ f, lane });
-      }
-      return { items: out, n: Math.max(1, ends.length) };
-    };
+    const main = this.screen === "main";
+    const L = (this.ln = main ? LN_MAIN : LN_ALL);
     // 格子图：这一页上没有片段的 Deck 只留组头那一行，省下来的高分给有片段的 Deck（格子变高，线看得更清楚）。
-    // 整块的高不变（按「每台都展开、格子最矮」算好的），所以翻页时下面的东西不动
-    const nEl = this.elemRows.length, FILTER_H = GR.filter;
+    // 一屏时整块的高不变（按「每台都展开、格子最矮」算好的），所以翻页时下面的东西不动；
+    // 主屏上整块铺到窗口底（fitH）：格子的高 = 把剩下的高按「这一页有几台展开」分完（放不下就压扁，见 LN_MAIN）
+    const nEl = this.elemRows.length;
     const on = this._decksOnPage();
     this._pageKey = [...on].join(",");
-    const rowMin = nEl ? Math.max(GR.row, Math.ceil((KEY_PARAMS.length * GR.key) / nEl)) : GR.row; // 声部少的谱：格子高一点，左边图例的四行要放得下
-    const body = GR.src + nEl * rowMin + 2 + LN.gap + FILTER_H + LN.gap; // 一台 Deck 展开时组头下面占多高（格子最矮时）
-    const nOff = this.decks.filter((d) => !on.has(d)).length;
-    const rh = nEl && on.size ? Math.min(Math.max(GR.max, rowMin), rowMin + Math.floor((nOff * body) / (on.size * nEl))) : rowMin;
-    let y = LN.ruler + LN.gap, full = y;
-    this.lnRows = [{ kind: "ruler", y: 0, h: LN.ruler }];
-    for (const d of [...this.decks, 0]) {
-      const fx = pack(fxOf(d));
-      if (!d && !fx.items.length) continue;
-      if (this.lnRows.length > 1) { y += LN.group; full += LN.group; }
-      const hh = Math.max(LN.head, 4 + fx.n * LN.band);
-      this.lnRows.push({ kind: "head", deck: d, y, h: hh, fx });
-      y += hh + LN.gap;
-      full += hh + LN.gap + (d && nEl ? body : 0);
-      if (!d) continue;
-      if (nEl) {
-        if (!on.has(d)) continue; // 这一页没有它的片段：只留组头
-        const gh = GR.src + nEl * rh + 2;
-        this.lnRows.push({ kind: "grid", deck: d, y, h: gh, rh });
-        y += gh + LN.gap;
-        this.lnRows.push({ kind: "param", deck: d, param: "filter", y, h: FILTER_H });
-        y += FILTER_H + LN.gap;
-      } else for (const p of LANE_PARAMS) { this.lnRows.push({ kind: "param", deck: d, param: p, y, h: LN.row }); y += LN.row + LN.gap; }
+    let out;
+    if (main) {
+      const a = this.b0, b = this.b0 + this.W / this.ppb, packs = this._fxPacks();
+      const thin = (d) => !packs.get(d).items.some((i) => i.f.end + (i.f.tail || 0) > a && i.f.start < b); // 它的效果（尾音）也不在这一页上
+      const cells = on.size * nEl;
+      const fit = (sayH) => (cells ? Math.floor((this.fitH - this._layRows(L, on, 0, sayH, thin).y) / cells) : 0);
+      let sayH = this.saysOn ? L.say : 0, rh = fit(sayH);
+      if (sayH && cells && rh < L.rowSay) { sayH = 0; rh = fit(0); } // 这一页展开的 Deck 多：先把「正在 / 下一步」让出来（第二屏上有）
+      out = this._layRows(L, on, clamp(rh, L.rowFloor, L.rowMax), sayH, thin);
+      this.lnH = Math.max(out.y, this.fitH);
+    } else {
+      const probe = this._layRows(L, on, 0, 0, null), nOff = this.decks.filter((d) => !on.has(d)).length;
+      out = this._layRows(L, on, nEl && on.size ? Math.min(Math.max(GR.max, probe.rowMin), probe.rowMin + Math.floor((nOff * probe.body) / (on.size * nEl))) : probe.rowMin, 0, null);
+      this.lnH = nEl ? Math.max(out.y, out.full) : out.y;
     }
-    this.lnH = nEl ? Math.max(y, full) : y;
+    this.lnRows = out.rows;
     // 每条旋钮线画在哪：一行一条的（param 那种行），或者叠在格子图上的（HIGH / MID / LOW / 推子共用格子那一块的高）
     this.slots = [];
     for (const r of this.lnRows) {
@@ -962,10 +1113,9 @@ export class Live5View {
     this.dirty = false;
     this._drawnBeat = beat;
     this._drawnB0 = this.b0;
-    this._drawArr(beat);
-    this._drawTracks(beat);
-    this._drawLanes(beat);
-    this._drawDecks(beat);
+    // 两屏：主屏只有 Set 安排图和曲线，第二屏只有整首曲子和滚动波形（没在这个窗口里的不画）
+    if (this.screen !== "second") { this._drawArr(beat); this._drawLanes(beat); }
+    if (this.screen !== "main") { this._drawTracks(beat); this._drawDecks(beat); }
     const whole = Math.floor(beat);
     if (whole !== this._tickBeat) { this._tickBeat = whole; this._tick(beat); }
     const t = performance.now();
@@ -1524,7 +1674,7 @@ export class Live5View {
 
   // 每台 Deck 的 EQ / Filter / 推子曲线：和总览同一段全场小节
   _drawLanes(beat) {
-    const W = this.W, H = this.lnH, ch = this.chart;
+    const W = this.W, H = this.lnH, ch = this.chart, L = this.ln;
     if (!W || !this.lnRows) return;
     const g = sizeCanvas(this.lcanvas, W, H);
     const ppb = (this._curPpb = this.ppb), b0 = this.b0, bB = b0 + W / ppb;
@@ -1536,8 +1686,8 @@ export class Live5View {
       if (r.kind === "ruler") {
         g.fillStyle = BG;
         g.fillRect(0, r.y, W, r.h);
-        g.font = "10px ui-monospace, Menlo, monospace";
-        const barPx = ppb * BEATS;
+        g.font = `${L.rulerFont}px ui-monospace, Menlo, monospace`;
+        const barPx = ppb * BEATS, ty = r.y + L.rulerFont + 2;
         const step = [1, 2, 4, 8, 16, 32].find((n) => n * barPx >= 34) || 64;
         // 变速的那一段：标尺底下一道黄线，写上从多少到多少。字让开这一小节的小节号；被它占住的小节号不写（不叠在一起）
         const t = ch.tempo || [], pills = [];
@@ -1558,25 +1708,25 @@ export class Live5View {
           const label = String(bar + 1), lw = g.measureText(label).width;
           if (pills.some((q) => x + 3 + lw > q.tx - 5 && x + 3 < q.tx + q.tw + 5)) continue;
           g.fillStyle = bar % (step * 4) === 0 ? "#e8ecf3" : "#8a92a3";
-          g.fillText(label, x + 3, r.y + 12);
+          g.fillText(label, x + 3, ty);
         }
         for (const q of pills) {
           g.fillStyle = "rgba(240,192,80,.9)";
           g.fillRect(q.x0, r.y + r.h - 6, Math.max(2, q.x1 - q.x0), 2);
           g.fillStyle = BG;
-          g.fillRect(q.tx - 4, r.y + 1, q.tw + 8, 14);
+          g.fillRect(q.tx - 4, r.y + 1, q.tw + 8, L.rulerFont + 4);
           g.fillStyle = "rgba(240,192,80,.95)";
-          g.fillText(q.text, q.tx, r.y + 12);
+          g.fillText(q.text, q.tx, ty);
         }
         continue;
       }
       if (r.kind === "head") {
         // 落在这台 Deck 上的效果：一条带子，淡色的那一截是关掉以后的尾音
-        g.font = "bold 11px sans-serif";
+        g.font = `bold ${L.fxFont}px sans-serif`;
         for (const { f, lane } of r.fx.items) {
           const x0 = X(f.start), x1 = X(f.end), x2 = X(f.end + (f.tail || 0));
           if (x2 < 0 || x0 > W) continue;
-          const y = r.y + 3 + lane * LN.band, hh = LN.band - 3, k = FXC[fxCat(f)];
+          const y = r.y + 3 + lane * L.band, hh = L.band - 3, k = FXC[fxCat(f)];
           const on = st && (st.fx || []).some((x) => x.id === f.id && !x.tail && x.on !== false);
           g.fillStyle = `rgba(${k.rgb},.16)`;
           g.fillRect(x1, y, x2 - x1, hh);
@@ -1587,11 +1737,12 @@ export class Live5View {
           g.fillRect(x1, y, Math.max(0, x2 - x1), 1);
           g.fillStyle = k.ink;
           const tx = Math.max(x0, 0) + 4;
-          g.fillText(fitText(g, `${f.id} ${f.name}`, Math.max(x2, x1) - tx - 4), tx, y + hh - 2);
+          g.fillText(fitText(g, `${f.id} ${f.name}`, Math.max(x2, x1) - tx - 4), tx, y + Math.round((hh + L.fxFont) / 2) - 1);
         }
         continue;
       }
       if (r.kind === "grid") { this._drawGrid(g, r, X, b0, bB, W); continue; }
+      if (r.kind === "say") { g.fillStyle = "#0f1218"; g.fillRect(0, r.y, W, r.h); continue; } // 「正在 / 下一步」：字在 saysEl 里，这里只铺底
       const d = r.deck, param = r.param, col = laneColor(param, d);
       g.fillStyle = "#12151b";
       g.fillRect(0, r.y, W, r.h);
@@ -1619,7 +1770,7 @@ export class Live5View {
         g.globalAlpha = 1; g.lineWidth = 1;
       }
     }
-    const top = LN.ruler;
+    const top = L.ruler;
     this._barLines(g, X, b0, bB, top, H);
     // 主要的交接：标尺底下一道橙色（从下一首进来到上一首交完），换低频的那一拍一条蓝线贯穿下来
     g.font = "bold 10px sans-serif";
@@ -2216,6 +2367,15 @@ export class Live5View {
       setText(o.next, first ? nextText : "后面没有动作了");
       o.next.classList.toggle("dim", !first);
       o.nextBox.title = first ? `${when}：${nextText}` : "";
+      const s = this.say && this.say[d];
+      if (s) {
+        s.now.replaceChildren(...[...o.now.childNodes].map((n) => n.cloneNode(true)));
+        s.nowBox.title = o.nowBox.title;
+        setText(s.nextWhen, when);
+        setText(s.next, o.next.textContent);
+        s.next.classList.toggle("dim", !first);
+        s.nextBox.title = o.nextBox.title;
+      }
     }
   }
 
@@ -2373,7 +2533,7 @@ export class Live5View {
     const row = this.lnRows.find((r) => y >= r.y && y < r.y + r.h) || null;
     const beat = this.b0 + x / this.ppb;
     if (!row || beat < -LEAD_IN || beat > (this.chart.length || 0) + BEATS) { T.classList.add("hidden"); return; }
-    const key = `${row.kind}${row.deck || ""}${row.param || ""}:${Math.floor(beat)}:${row.kind === "head" ? Math.floor((y - row.y - 3) / LN.band) : ""}`;
+    const key = `${row.kind}${row.deck || ""}${row.param || ""}:${Math.floor(beat)}:${row.kind === "head" ? Math.floor((y - row.y - 3) / this.ln.band) : ""}`;
     if (key !== this._tipKey) {
       this._tipKey = key;
       const lines = this._tipLines(row, beat, y);
@@ -2421,8 +2581,9 @@ export class Live5View {
       return [head(`D${row.deck} ${PARAM_ZH[row.param]} · 全场 ${pos}`), el("div", { class: "l5-tip-v" }, "谱上：", el("b", {}, v.text),
         v.ramp ? el("span", { class: "dim" }, `渐变中，到 ${posText(v.to.at)}`) : null, el("span", { class: "dim" }, c.id))];
     }
+    if (row.kind === "say") return [];
     // 组头：这一行画的是效果
-    const lane = Math.floor((y - row.y - 3) / LN.band);
+    const lane = Math.floor((y - row.y - 3) / this.ln.band);
     const it = row.fx.items.find((i) => i.lane === lane && beat >= i.f.start && beat < i.f.end + (i.f.tail || 0));
     if (!it) return [];
     const f = it.f;

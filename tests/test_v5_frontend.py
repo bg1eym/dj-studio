@@ -21,7 +21,8 @@ BEATS = [0.0, 100.0, 384.0, 400.5, 448.0, 600.0, 704.0, 730.0, 768.0, 960.0]
 
 SCRIPT = r"""
 import { eqHours, eqDb, laneFrac, nativeOf, waveCol, eachSrcBar, globalOfSrc, clipSpans, clipPick, clipBands, secAt, clock, pageStart, glide,
-  overlayFrac, elemLevel, filterPass, GRID_NOON, passThrough, cellLook, LAMP, gridY, fxCat, faderGate, FADER_GATE, timeTicks, sectionAt, pageSection, sectionLead } from "./live5.js";
+  overlayFrac, elemLevel, filterPass, GRID_NOON, passThrough, cellLook, LAMP, gridY, fxCat, faderGate, FADER_GATE, timeTicks, sectionAt, pageSection, sectionLead, mainFit, layRows, LN_ALL, LN_MAIN } from "./live5.js";
+import { Screens, screenRole, SCREEN2_URL } from "./screens.js";
 import { eqHours as v4Hours, faderPos } from "./live.js";
 import { overviewColumns, stackColumn } from "./wavedraw.js";
 const out = {};
@@ -147,6 +148,94 @@ out.scenePages = [320, 330, 415.9, 416].map((b) => pageStart(b, 128, 320)); // �
   out.page = { p0: pg(0), p50: pg(50), p95: pg(95.9), p96: pg(96), p127: pg(127), p128: pg(128), p300: pg(300), p304: pg(304), p319: pg(319), p330: pg(330),
     p336: pg(336), p900: pg(900), neg: pg(-8) };
 }
+// 两屏：主屏上文字提示放不放得下（先保 EQ 图，再保每台 Deck 的「正在 / 下一步」，最后才是场景的思路）
+out.fit = { all: mainFit(900, 76, 725, 584), says: mainFit(790, 76, 725, 584), easy: mainFit(600, 76, 725, 584), none: mainFit(500, 76, 725, 584),
+  two: mainFit(700, 76, 500, 584), twoTight: mainFit(650, 76, 500, 584), neg: mainFit(-20, 76, 725, 584) };
+// 曲线的行怎么排：一屏时（和以前一样）、两屏时的主屏（行加高、多一行「正在 / 下一步」、不在这一页上的 Deck 组头变细）、没写元素表的谱
+{
+  const P = (n1, n2, n0) => new Map([[1, { items: [1], n: n1 }], [2, { items: [1], n: n2 }], [3, { items: [], n: 1 }], [4, { items: [], n: 1 }], [0, { items: n0 ? [1] : [], n: 1 }]]);
+  const sum = (r) => ({ y: r.y, full: r.full, rows: r.rows.map((x) => `${x.kind}${x.deck ?? ""}${x.param ? "." + x.param : ""}@${x.y}+${x.h}`) });
+  out.lay = {
+    all: sum(layRows([1, 2, 3, 4], P(1, 2, 1), 9, LN_ALL, new Set([1, 2]), 20, 0, null)),
+    main: sum(layRows([1, 2, 3, 4], P(1, 2, 1), 9, LN_MAIN, new Set([1, 2]), 20, LN_MAIN.say, () => true)),
+    mainFx: sum(layRows([1, 2, 3, 4], P(1, 2, 1), 9, LN_MAIN, new Set([1]), 20, 0, (d) => d !== 2)),
+    bare: sum(layRows([1, 2], P(1, 1, 0), 0, LN_MAIN, new Set(), 0, LN_MAIN.say, () => true)),
+    few: layRows([1, 2], P(1, 1, 0), 3, LN_ALL, new Set([1, 2]), 20, 0, null).rowMin,
+  };
+}
+// 两屏：两个窗口怎么打招呼。假的浏览器：一条共用的广播频道（发的人自己收不到）、开出来的窗口就是「第二屏」那个对象
+{
+  const world = () => {
+    const w = { log: [], peers: [], timers: [], store: false, blocked: false, popup: null };
+    w.make = (role) => {
+      const me = { role, closed: false, full: false, modes: [] };
+      me.s = new Screens({ role,
+        post: (m) => { w.log.push(`${role}:${m.t}`); for (const p of w.peers) if (p !== me && !p.closed) p.s.onMessage(m); },
+        open: () => { if (w.blocked) return null; w.popup = w.make("second"); w.popup.s.start(); return w.popup; },
+        close: (win) => { win.closed = true; }, closed: (win) => win.closed,
+        closeSelf: () => { me.closed = true; }, toFull: () => { me.full = true; },
+        store: { get: () => w.store, set: (v) => { w.store = v; } }, later: (fn) => w.timers.push(fn) }, (m) => me.modes.push(m));
+      w.peers.push(me);
+      return me;
+    };
+    w.tick = () => { const t = w.timers.splice(0); for (const fn of t) fn(); };
+    return w;
+  };
+  const sc = {};
+  { // 分两屏 → 合成一屏（在主屏上按）
+    const w = world(), main = w.make("main");
+    main.s.start();
+    sc.start = [main.s.mode(), w.log.length];
+    sc.split = [main.s.splitOn(), main.s.mode(), w.popup.s.mode(), w.store, w.log.join(" ")];
+    main.s.merge();
+    sc.merge = [main.s.mode(), w.popup.closed, w.store, main.modes.join(" ")];
+  }
+  { // 在第二屏上按「合成一屏」：主屏应了，第二屏自己关
+    const w = world(), main = w.make("main");
+    main.s.splitOn();
+    w.popup.s.merge();
+    w.tick();
+    sc.merge2 = [main.s.mode(), w.popup.closed, w.popup.full, w.store];
+  }
+  { // 第二个窗口被直接关掉：说了 bye 的、没来得及说的（主屏隔一会看一眼）
+    const w = world(), main = w.make("main");
+    main.s.splitOn();
+    w.popup.s.onUnload();
+    sc.bye = [main.s.mode(), w.store];
+    main.s.splitOn();
+    w.popup.closed = true;
+    const before = main.s.mode();
+    main.s.poll();
+    sc.poll = [before, main.s.mode()];
+  }
+  { // 主屏刷新了：第二屏还在 → 还是分着；第二屏早关了 → 回到一屏，也不再记着「分着」
+    const w = world(), old = w.make("main");
+    old.s.splitOn();
+    old.closed = true; // 旧的主屏页面没了（刷新）
+    const fresh = w.make("main");
+    fresh.s.start();
+    sc.reload = [fresh.s.mode(), w.log.slice(-2).join(" ")];
+    const w2 = world();
+    w2.store = true;
+    const lone = w2.make("main");
+    lone.s.start();
+    const asked = lone.s.mode();
+    w2.tick();
+    sc.stale = [asked, lone.s.mode(), w2.store];
+  }
+  { // 浏览器拦住了新窗口：什么都不变；主屏不在了，第二屏上按「合成一屏」= 自己变回完整的一页
+    const w = world(), main = w.make("main");
+    w.blocked = true;
+    sc.blocked = [main.s.splitOn(), main.s.mode(), w.store];
+    const w2 = world(), alone = w2.make("second");
+    alone.s.start();
+    alone.s.merge();
+    w2.tick();
+    sc.alone = [alone.s.mode(), alone.full, alone.closed];
+  }
+  sc.role = [screenRole("?screen=2"), screenRole(""), screenRole("?x=1&screen=2"), screenRole("?screen=3"), SCREEN2_URL];
+  out.screens = sc;
+}
 console.log(JSON.stringify(out));
 """
 
@@ -154,7 +243,7 @@ console.log(JSON.stringify(out));
 @pytest.fixture(scope="module")
 def out(tmp_path_factory):
     d = tmp_path_factory.mktemp("live5")
-    for name in ("live5.js", "live.js", "chart5.js", "wavedraw.js"):
+    for name in ("live5.js", "live.js", "chart5.js", "wavedraw.js", "screens.js"):
         shutil.copy(STATIC / name, d / name)
     (d / "package.json").write_text('{"type": "module"}')
     (d / "t.js").write_text(SCRIPT)
@@ -338,3 +427,51 @@ def test_time_ticks_of_the_whole_set(out):
         m, sc = text.split(":")
         assert sec == pytest.approx(int(m) * 60 + int(sc), abs=0.01)
     assert len(out["ticksRamp"]) >= 4 and out["ticksNone"] == []
+
+
+def test_main_screen_keeps_the_eq_view_first_then_the_text_hints(out):
+    """两屏时的主屏（用户要的：Set 安排图 + EQ / 效果，文字提示放大，「没地方就放到第二屏」）：窗口有多高决定放哪些文字提示。
+    先保 EQ 图；够高再放每台 Deck 的「正在 / 下一步」；忙的页（三台 Deck 展开）上也放得下，才连场景的思路一起放。"""
+    f = out["fit"]
+    assert f["all"] == {"logic": True, "says": True, "h": 824}  # 够高：三样都放，图铺剩下的高
+    assert f["says"] == {"logic": False, "says": True, "h": 790}  # 放了场景的思路，忙的页就放不下了：只放「正在 / 下一步」
+    assert f["easy"] == {"logic": False, "says": True, "h": 600}  # 只在松的页上放得下：照放（忙的页上那一行自己让出来）
+    assert f["none"] == {"logic": False, "says": False, "h": 500}  # 再矮：文字提示只在第二屏
+    assert f["two"]["logic"] and f["two"]["says"]  # 只有两台 Deck 的谱：没有「忙的页」，按两台展开、格子不压算
+    assert f["twoTight"] == {"logic": False, "says": True, "h": 650} and f["neg"]["h"] == 0
+
+
+def test_two_windows_split_and_merge(out):
+    """「分两屏 / 合成一屏」：两个窗口是同一个页面开了两次（各连各的服务器），screens.js 只管谁是主屏、谁是第二屏、现在是不是分着。
+    第二个窗口不管怎么没的（按按钮、直接关掉、没来得及打招呼），主屏都回到一屏：东西不会少。"""
+    s = out["screens"]
+    assert s["start"] == ["all", 0]  # 平常就是一屏，不往外说话
+    assert s["split"] == [True, "main", "second", True, "second:hello"]  # 按「分两屏」：这个窗口变主屏，新开的是第二屏
+    assert s["merge"] == ["all", True, False, "main all"]  # 按「合成一屏」：第二个窗口关掉，这边回到一屏
+    assert s["merge2"] == ["all", True, False, False]  # 在第二屏上按：它自己关（不是变成又一个完整的页面）
+    assert s["bye"] == ["all", False] and s["poll"] == ["main", "all"]
+    assert s["reload"] == ["main", "main:ping second:pong"]  # 主屏刷新：问一声，第二屏还在就还是分着
+    assert s["stale"] == ["all", "all", False]  # 没人应：不分，也不再记着
+    assert s["blocked"] == [False, "all", False]
+    assert s["alone"] == ["second", True, False]  # 主屏不在了：第二屏变回完整的一页
+    assert s["role"] == ["second", "main", "second", "main", "/?screen=2#home"]
+
+
+def test_lane_rows_single_screen_as_before_and_bigger_on_the_main_screen(out):
+    """曲线那张图的行。一屏时和以前一样（这一页上没有片段的 Deck 只留组头，整块的高按「每台都展开、格子最矮」算）；
+    两屏时的主屏：标尺、组头、效果的带子加高，展开的 Deck 多一行「正在 / 下一步」，不在这一页上的 Deck 组头只留细的一条
+    （它的效果还在这一页上的不变细）；没写元素表的谱每台都展开。"""
+    a = out["lay"]["all"]
+    assert a["rows"] == ["ruler@0+22", "head1@24+21", "grid1@47+193", "param1.filter@242+22", "head2@273+38", "grid2@313+193", "param2.filter@508+22",
+                         "head3@539+21", "head4@569+21", "head0@599+21"]
+    assert (a["y"], a["full"]) == (622, 808)
+    m = out["lay"]["main"]
+    assert m["rows"] == ["ruler@0+24", "head1@26+27", "say1@55+30", "grid1@87+193", "param1.filter@282+22", "head2@313+50", "say2@365+30", "grid2@397+193",
+                         "param2.filter@592+22", "head3@623+20", "head4@652+20", "head0@681+27"]
+    assert m["y"] == 710
+    f = out["lay"]["mainFx"]  # Deck 2 不在这一页上，但它的效果（尾音）还在：组头照原样留着，带子画得下
+    assert f["rows"][4:] == ["head2@281+50", "head3@340+20", "head4@369+20", "head0@398+27"] and f["y"] == 427
+    b = out["lay"]["bare"]  # 没写元素表：一行一条线，每台都展开、都有「正在 / 下一步」；没有进主输出的效果就没有那一组
+    assert b["rows"][:8] == ["ruler@0+24", "head1@26+27", "say1@55+30", "param1.hi@87+24", "param1.mid@113+24", "param1.lo@139+24", "param1.filter@165+24", "param1.vol@191+24"]
+    assert b["y"] == 415 and len(b["rows"]) == 15
+    assert out["lay"]["few"] == 20  # 只有三个声部的谱：格子最矮 20（左边图例的四行要放得下）
