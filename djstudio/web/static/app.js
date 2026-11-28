@@ -2,6 +2,7 @@
 import { Wave } from "./wave.js";
 import { LiveView } from "./live.js";
 import { Live5View } from "./live5.js";
+import { SCREEN2_URL, Screens, screenRole } from "./screens.js";
 
 // ------------------------------------------------------------------ 工具
 
@@ -198,6 +199,46 @@ const S = {
   showCompiled: null,
 };
 
+// ------------------------------------------------------------------ 两屏（screens.js）：演出画面分到两个窗口
+
+const screenChan = "BroadcastChannel" in window ? new BroadcastChannel("djstudio.screens") : null;
+const screens = new Screens({
+  role: screenRole(location.search),
+  post: (m) => { if (screenChan) screenChan.postMessage(m); },
+  // 新窗口不带标签栏和工具栏（地方都留给图）；开在哪台显示器上浏览器说了算，拖过去就行
+  open: () => window.open(SCREEN2_URL, "djstudio-screen2", "popup=yes,width=1500,height=950"),
+  close: (w) => { try { w.close(); } catch { /* 已经关了 */ } },
+  closed: (w) => { try { return w.closed; } catch { return true; } },
+  // 第二屏关自己：是脚本开的窗口才关得掉；关不掉（手动开的这个地址）就变回完整的一页
+  closeSelf: () => { window.close(); setTimeout(() => location.replace("/#home"), 400); },
+  toFull: () => location.replace("/#home"),
+  store: {
+    get: () => { try { return localStorage.getItem("djs.l5.split") === "1"; } catch { return false; } },
+    set: (v) => { try { if (v) localStorage.setItem("djs.l5.split", "1"); else localStorage.removeItem("djs.l5.split"); } catch { /* 无痕窗口 */ } },
+  },
+  later: (fn, ms) => setTimeout(fn, ms),
+}, () => applyScreen());
+if (screenChan) screenChan.onmessage = (e) => screens.onMessage(e.data);
+window.addEventListener("pagehide", () => screens.onUnload());
+setInterval(() => screens.poll(), 1000);
+
+// 这个窗口显示哪一部分：页面的导航条、停止那一条、运行日志跟着收 / 放（style.css 的 body.scr-main / body.scr-second），演出画面换版面
+function applyScreen() {
+  const m = screens.mode();
+  document.title = m === "second" ? "DJ Studio · 第二屏" : "DJ Studio";
+  live5.setScreen(m);
+  syncScreenChrome();
+  if (S.tab === "home" && S.homeMode) renderHome(true); // 停止 / 继续那几个按钮跟着换地方
+}
+
+// 页面本身跟着收 / 放：主屏只在真的显示着四 Deck 演出画面时才收导航条（回到首页放谱、分析的时候导航条照常在）；第二屏一直收着
+function syncScreenChrome() {
+  const m = screens.mode();
+  const live = S.tab === "home" && S.homeMode === "live" && isV5Show();
+  document.body.classList.toggle("scr-main", m === "main" && live);
+  document.body.classList.toggle("scr-second", m === "second");
+}
+
 // ------------------------------------------------------------------ 路由
 
 // 首页（#home）一页走完；高级（控制台 / 曲库 / Set / 体检）收在右上角
@@ -205,6 +246,7 @@ const TABS = ["home", "show", "library", "sets", "doctor"];
 function route() {
   let tab = (location.hash.slice(1) || "home").split("/")[0];
   if (!TABS.includes(tab)) tab = "home"; // 旧链接 #start 等
+  if (screens.role === "second") tab = "home"; // 第二屏只有演出画面（它的那一部分）
   S.tab = tab;
   for (const a of document.querySelectorAll("#tabs a")) a.classList.toggle("active", a.dataset.tab === S.tab);
   $("#tabs").classList.toggle("hidden", S.tab === "home");
@@ -215,6 +257,7 @@ function route() {
     if (s.id !== "tab-" + S.tab && (s.id === "tab-home" || s.id === "tab-show")) s.innerHTML = "";
   }
   S.homeMode = null;
+  syncScreenChrome();
   if (S.tab === "home") { renderHome(true); schedulePlanReload(); }
   if (S.tab === "library") renderLibrary();
   if (S.tab === "sets") renderSets();
@@ -457,6 +500,17 @@ async function renderHome(force = false) {
   if (!root || S.tab !== "home") return;
   const mode = homeMode();
   const playing = !!(S.state && S.state.playing);
+  if (screens.role === "second" && mode !== "live") { // 第二屏：没在演出就只写一句话（放谱、分析、开始都在主屏上做）
+    if (S.homeMode !== "screen2-idle") {
+      S.homeMode = "screen2-idle";
+      root.innerHTML = "";
+      put(root, h("div", { class: "screen2-idle" }, h("b", {}, "DJ Studio · 第二屏"),
+        h("div", {}, "演出开始以后，这里显示整首曲子、每台 Deck 的滚动波形和接下来的动作。"),
+        h("div", {}, "Set 安排图、调音台和 EQ / 效果在主屏那个窗口里。"),
+        h("div", { style: "margin-top:14px" }, h("button", { onclick: () => screens.merge() }, "⧉ 合成一屏"))));
+    }
+    return;
+  }
   if (mode === "live" && playing !== S.homeLivePlaying) force = true; // 停下了：「停止」换成「再开始」
   if (mode === S.homeMode && !force && root.childElementCount) {
     if (mode === "drop" || mode === "plan") renderHomePlan();
@@ -465,6 +519,7 @@ async function renderHome(force = false) {
     return;
   }
   S.homeMode = mode;
+  syncScreenChrome();
   const seq = (S.homeSeq = (S.homeSeq || 0) + 1);
   if (mode === "live") {
     S.homeLivePlaying = playing;
@@ -476,18 +531,23 @@ async function renderHome(force = false) {
     const prog = S.progress || {};
     const resume = S.state && S.state.resume;
     const v5 = isV5Show(); // 曲谱 v5：四 Deck 共轴的演出画面（live5.js）；状态并进顶上这一行，省出地方给图
+    syncScreenChrome();
+    // 停止 / 继续 / 回到开始。两屏时的主屏：这几个按钮挪进演出画面顶上那一行（这一条整个收起来，高让给图）
+    const ctl = playing ? [h("button", { class: "danger", onclick: (e) => busy(e, "停止中…", stopShow) }, "■ 停止")]
+      : [resume && resume.set === S.showSetId
+          ? h("button", { class: "primary", title: "从停下的位置接着放", onclick: (e) => busy(e, "启动中…", resumeShow) }, `▶ 继续（${resume.label}）`)
+          : null,
+        h("button", { onclick: () => { S.homeDone = prog.started_at; renderHome(true); } }, "回到开始")];
+    const inView = v5 && screens.mode() === "main"; // 这时页面顶上那一条是收起来的（style.css：body.scr-main .home-live-bar.v5）
+    live5.setTools(inView ? ctl : null);
     put(root,
-      h("div", { class: "panel row home-live-bar" },
+      h("div", { class: "panel row home-live-bar" + (v5 ? " v5" : "") },
         h("b", {}, (S.showCompiled && S.showCompiled.set && S.showCompiled.set.name) || S.showSetId || ""),
         v5 ? h("span", { class: "grow show-status5", id: "show-status" }) : h("span", { class: "grow" }),
         v5 ? [h("a", { href: `/api/v5/${encodeURIComponent(S.showSetId)}/cuesheet.md`, target: "_blank", class: "dim", style: "margin-right:12px" }, "Hot Cue 表"),
           h("a", { href: `/static/handover.html?set=${encodeURIComponent(S.showSetId)}`, target: "_blank", class: "dim", style: "margin-right:12px" }, "交接说明")]
           : h("a", { href: `/api/sets/${S.showSetId}/cuesheet.md`, target: "_blank", class: "dim", style: "margin-right:12px" }, "Hot Cue 表"),
-        playing ? h("button", { class: "danger", onclick: (e) => busy(e, "停止中…", stopShow) }, "■ 停止")
-          : [resume && resume.set === S.showSetId
-              ? h("button", { class: "primary", title: "从停下的位置接着放", onclick: (e) => busy(e, "启动中…", resumeShow) }, `▶ 继续（${resume.label}）`)
-              : null,
-            h("button", { onclick: () => { S.homeDone = prog.started_at; renderHome(true); } }, "回到开始")]),
+        inView ? null : ctl),
       v5 ? null : h("div", { class: "panel", id: "show-status" }),
       v5 ? live5Root : liveRoot,
       h("details", { class: "panel job-log" }, h("summary", {}, "运行日志"), h("div", { class: "log", id: "show-log" })),
@@ -1461,6 +1521,11 @@ const live = new LiveView(liveRoot, async (id) => {
 // 曲谱 v5 的演出画面（live5.js）：和上面一样只有一个实例，换页时搬过去
 const live5Root = h("div", { id: "live5" });
 const live5 = new Live5View(live5Root, { api, toast, onSeek: (beat) => guard(() => seekShow5(beat)),
+  // 「分两屏 / 合成一屏」：开第二个窗口（被浏览器拦了就说一声），或者关掉它
+  onScreen: (what) => {
+    if (what !== "split") { screens.merge(); return; }
+    if (!screens.splitOn()) toast("浏览器拦住了新窗口：在地址栏右边允许这个网页弹出窗口，再点一次「分两屏」", true);
+  },
   // 每份素材的三频段波形（和两 Deck 的演出页同一份数据）
   loadTrack: (id) => api("GET", `/api/tracks/${id}/waveform`) });
 
@@ -1614,5 +1679,7 @@ $("#quit-link").addEventListener("click", (e) => {
   await guard(loadState);
   await guard(loadTracks);
   connectEvents();
+  applyScreen();
   route();
+  screens.start();
 })();
