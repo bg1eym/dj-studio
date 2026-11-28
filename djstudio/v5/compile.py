@@ -10,6 +10,7 @@
 - 效果：检查参数、算尾音、给每个发送效果分一个实例（同一时间一个实例只给一个效果）；
 - 能力检查：谱要的东西引擎没有 → 指出场景、目标和行号，不略过；
 - 提示（不是错误）：多个低频来源、两条声线、中频可能拥挤——只按旋钮位估计，写成「可能」，可以在场景里标成有意安排。
+  效果的量太小、大概听不出来（livefx.QUIET：量出来的线，只看参数）也是提示，场景里标「有意：轻效果」就不提。
 
 错误和提示分开：错误 = 这份谱不能演出；提示 = 值得看一眼。两类都带谱里的行号。
 """
@@ -26,7 +27,7 @@ from ..compiler import _lane_native, to_native
 from ..grid import BAR1_TOL, Grid
 from ..setspec import knob_text
 from .caps import BUILTIN, Caps
-from .livefx import LIVE_KINDS, compile_live, restore_need
+from .livefx import LIVE_KINDS, compile_live, quiet_send, restore_need, send_dose
 from .model import FX_SEND, PARAMS, Clip, Fx, Jump, Loop, Project, Scene
 from .pos import BEATS_PER_BAR, fmt_dur, fmt_pos
 
@@ -334,6 +335,19 @@ def _zh_pos(b: Fraction | float) -> str:
 
 def scene_of(p: Project, at: Fraction | float) -> Scene | None:
     return next((s for s in p.scenes if s.start <= at < s.end), None)
+
+
+def light_ok(p: Project, at: Fraction | float) -> bool:
+    """这一拍所在的场景标了「有意：轻效果」：量小的效果不再提示（livefx.QUIET）。"""
+    sc = scene_of(p, at)
+    return bool(sc and "fx_light" in sc.intent)
+
+
+def quiet_fix(p: Project, at: Fraction | float, fix: str) -> str:
+    """「量太小」的提示怎么改：在场景里的，补一句可以标成有意（场景外面的没有地方标）。"""
+    from .livefx import QUIET_FIX
+
+    return fix + ("；" + QUIET_FIX if scene_of(p, at) else "")
 
 
 def compile_project(p: Project, resolve: Callable[[Any], AssetInfo | None], caps: Caps = BUILTIN,
@@ -692,10 +706,14 @@ def _effects(c: Compiled5, p: Project, err: Callable[..., None], hint: Callable[
                 "把前面的效果早点关，或者把尾音写短")
             continue
         busy[slot] = end_all
+        send_c, wet_c = curve(f.send, 1.0), curve(f.wet, 1.0)
+        quiet = quiet_send(f.kind, send_dose(send_c, wet_c, float(f.start), float(f.end)))
+        if quiet and not p.legacy and "legacy" not in f.params and not light_ok(p, f.start):
+            hint("fx_quiet", w, quiet[0], f.line, quiet_fix(p, f.start, quiet[1]))
         c.fx.append({"id": f.id, "kind": f.kind, "clip": cc.clip.id, "deck": cc.clip.deck, "slot": slot,
                      "start": float(f.start), "end": float(f.end), "tail": round(tail, 4), "t80": round(t80, 4),
                      "p": {k: round(v, 6) for k, v in params.items()},
-                     "send": curve(f.send, 1.0), "wet": curve(f.wet, 1.0), "line": f.line, "route": f.route})
+                     "send": send_c, "wet": wet_c, "line": f.line, "route": f.route})
 
 
 def _crowd_hints(c: Compiled5, p: Project, hint: Callable[..., None]) -> None:

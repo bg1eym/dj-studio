@@ -65,7 +65,7 @@ FX_ROUTE = {"发送": "send", "send": "send", "辅助发送": "send", "插入": 
 # 效果参数的中文名 → 计划里的名字
 FX_KEYS = {"拍长": "beats", "反馈": "feedback", "乒乓": "pingpong", "衰减": "decay", "带宽": "bandwidth", "阻尼": "damping"}
 STRATEGY = {"作用": "purpose", "保留": "keep", "前景": "lead", "low": "low", "mid/high": "midhigh"}
-INTENT = {"多低频": "multi_low", "两条声线": "multi_vocal", "中频叠加": "multi_mid"}
+INTENT = {"多低频": "multi_low", "两条声线": "multi_vocal", "中频叠加": "multi_mid", "轻效果": "fx_light"}
 SCENE_RE = re.compile(r"^场景\s*0*(\d+)\s*(?:[：:]\s*(.*?))?\s*$")
 RANGE_RE = re.compile(r"[（(]\s*([0-9.+/\s]+?)\s*(?:[–\-—~～]|到|至)\s*([0-9.+/\s]+?)\s*[)）]\s*$")
 ELEMENT_TABLE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_\-]*)\s*(?:的)?\s*(?:元素|声部)(?:表)?$")  # 「### A2 元素」

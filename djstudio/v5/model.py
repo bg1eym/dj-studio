@@ -227,7 +227,7 @@ class Scene(_M):
     low: str = ""  # LOW：低频怎么交接 / 不交接
     midhigh: str = ""  # MID/HIGH：动哪些、为什么（或者为什么不动）
     roles: dict[str, str] = Field(default_factory=dict)  # "D1" → 角色
-    intent: list[str] = Field(default_factory=list)  # 标成「有意安排」的提示（multi_low / multi_vocal / multi_mid）
+    intent: list[str] = Field(default_factory=list)  # 标成「有意安排」的提示（multi_low / multi_vocal / multi_mid / fx_light）
     draft: bool = False
     note: str = ""
     line: int = 0

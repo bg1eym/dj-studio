@@ -148,7 +148,7 @@ def test_fx_example_compiles_clean_and_the_spec_recipes_come_from_it():
     ch = chart(c)
     assert [(h["from"], h["to"]) for h in ch["handovers"]] == [("C1", "C2")] and ch["handovers"][0]["swap"] == 320  # 一次交接，第 81 小节换低频
     spec = (DOCS / "SCORE_SPEC_V5.md").read_text(encoding="utf-8")
-    recipes = spec[spec.index("### 8.7"):spec.index("## 9 ")]
+    recipes = spec[spec.index("### 8.7"):spec.index("### 8.8")]
     rows = [ln for ln in recipes.splitlines() if ln.startswith("| F")]
     have = set(FX_EXAMPLE.read_text(encoding="utf-8").splitlines())
     assert len(rows) == 12 and len(set(rows)) == 12 and all(ln in have for ln in rows), [ln for ln in rows if ln not in have]
@@ -362,6 +362,83 @@ def test_the_same_knob_in_two_tables_must_not_overlap():
     assert not parse_text(touch).errors, [str(i) for i in parse_text(touch).errors]
     back = more("| 60.1 | 保持 | |\n| 58.1 | 9点 | |\n", col="MID")
     assert [i.code for i in parse_text(back).errors] == ["param_order"]
+
+
+def fx_issues(*edits: tuple[str, str], intent: bool = False):
+    """效果套路示例改几处以后的编译结果（它本身零错误零提示）。intent：在第一个场景里标「有意：轻效果」。"""
+    text = FX_EXAMPLE.read_text(encoding="utf-8")
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    if intent:
+        head = "- 作用：第一首自己走；每 16 小节的句尾用一手效果做记号，不动编排\n"
+        assert text.count(head) == 1
+        text = text.replace(head, head + "- 有意：轻效果\n")
+    r = parse_text(text, "fx")
+    assert r.ok, [str(i) for i in r.issues]
+    return text, compile_project(r.project, resolve)
+
+
+@pytest.mark.parametrize("old, new, key", [
+    ("拍长 1/2拍；送出 1/2；反馈 0.6", "拍长 1/2拍；送出 0 → 1/2；反馈 0.6", "| F1 |"),  # 一小节里从 0 加到一半：平均 1/4（0.4.9 的套路）
+    ("拍长 1/2拍；送出 1/2；反馈 0.6", "拍长 1/2拍；送出 1/4；反馈 0.6", "| F1 |"),
+    ("拍长 1/2拍；送出 1/2；反馈 0.6", "拍长 1/2拍；送出 1；返回 1/4；反馈 0.6", "| F1 |"),  # 送得满、返回小，也一样
+    ("衰减 0.8；送出 0 → 2/3", "衰减 0.8；送出 0 → 1/3", "| F10 |"),  # 0.4.9 的套路
+    ("周期 1/4拍；占空 1/2；深度 1", "周期 1/4拍；占空 1/2；深度 1/2", "| F2 |"),
+    ("周期 2小节；深度 0.9；反馈 0.7；混合 0.7", "周期 2小节；深度 0.9；反馈 0.7；混合 1/3", "| F8 |"),
+    ("音量 0 → 1/2；频率 400Hz → 8kHz", "音量 0 → 1/8；频率 400Hz → 8kHz", "| F5 |"),
+])
+def test_an_effect_too_small_to_hear_gets_a_hint(old, new, key):
+    """写谱最常见的毛病：效果的量太小，编得过、放出来听不到。量在线以下（livefx.QUIET，量出来的：比音乐低 10 dB 以上）
+    出一条提示，带行号和怎么改；不挡演出。场景里标了「有意：轻效果」就不提。"""
+    text, c = fx_issues((old, new))
+    assert c.ok and c.plan is not None and [i.code for i in c.issues] == ["fx_quiet"], [str(i) for i in c.issues]
+    h = c.hints[0]
+    assert h.level == "hint" and h.line == line_of(text, key) and "听不出来" in h.msg and "有意：轻效果" in h.fix
+    if key in ("| F1 |", "| F2 |"):  # 第一个场景里的：标成有意就不提（别的场景里的照提）
+        assert not fx_issues((old, new), intent=True)[1].issues
+    else:
+        assert [i.code for i in fx_issues((old, new), intent=True)[1].issues] == ["fx_quiet"]
+
+
+@pytest.mark.parametrize("old, new", [
+    ("拍长 1/2拍；送出 1/2；反馈 0.6", "拍长 1/2拍；送出 1/3；反馈 0.6"),
+    ("拍长 1/2拍；送出 1/2；反馈 0.6", "拍长 1/2拍；送出 0 → 2/3；反馈 0.6"),
+    ("拍长 1/2拍；送出 1/2；反馈 0.6", "拍长 1/2拍；反馈 0.6"),  # 不写 = 满送：很响，但不是「太小」
+    ("衰减 0.8；送出 0 → 2/3", "衰减 0.8；送出 1/4"),
+    ("衰减 0.8；送出 0 → 2/3", "衰减 0.8；送出 0 → 1/2"),
+    ("周期 1/4拍；占空 1/2；深度 1", "频段 HIGH；周期 1/4拍；占空 1/2；深度 3/4"),  # 只切 HIGH 很含蓄，但程序不替人判断频段
+    ("周期 2小节；深度 0.9；反馈 0.7；混合 0.7", "周期 2小节；混合 1/2"),
+    ("音量 0 → 1/2；频率 400Hz → 8kHz", "音量 0 → 1/4；频率 400Hz → 8kHz"),
+    ("音量 0 → 1/2；频率 400Hz → 8kHz", "频率 400Hz → 8kHz"),  # 不写音量 = 0 → 1/2
+    ("拍长 1/2拍；音高 +12；反馈 0.7；混合 1/4", "拍长 1/2拍；音高 +12"),  # 不写混合 = 1/4
+])
+def test_amounts_at_or_above_the_line_get_no_hint(old, new):
+    assert not fx_issues((old, new))[1].issues
+
+
+def test_defaults_are_the_measured_amounts():
+    """不写 = 建议的量：Noise 不写音量是 0 → 1/2（以前 0 → 1/4，偏轻），Spiral 不写混合是 1/4（以前 1/2，比音乐还响）。"""
+    _, c = fx_issues(("音量 0 → 1/2；频率 400Hz → 8kHz", ""), ("拍长 1/2拍；音高 +12；反馈 0.7；混合 1/4", ""))
+    units = {u["kind"]: u for b in c.plan["buses"] for u in b["units"]}
+    assert [v for _, v in units["noise"]["c"]["level"]] == [0.0, 0.5] and units["spiral"]["p"]["mix"] == 0.25
+
+
+def test_the_spec_quiet_lines_are_the_ones_the_code_uses():
+    """《曲谱规范 v5》第 8.8 节「量太小的线」那张表和 livefx.QUIET 是同一组数；「有意」认得的词和解析器一样。"""
+    import re
+
+    from djstudio.v5 import livefx
+    from djstudio.v5.score import FX_KIND, INTENT, _key
+
+    spec = (DOCS / "SCORE_SPEC_V5.md").read_text(encoding="utf-8")
+    part = spec[spec.index("**量太小的线**"):spec.index("**从 0 起的渐变**")]
+    rows = re.findall(r"^\| `([^`]+)` \| [^|]+ \| ([^|]+) \|$", part, flags=re.M)
+    assert {FX_KIND[_key(n)]: round(livefx.amount(v), 6) for n, v in rows} == {k: round(v, 6) for k, v in livefx.QUIET.items()}
+    words = next(ln for ln in spec.splitlines() if ln.startswith("| 有意 |"))
+    assert set(re.findall(r"`([^`]+)`", words)) == set(INTENT)
+    assert livefx.send_dose([[0.0, 0.0], [4.0, 0.5]], [[0.0, 1.0]], 0.0, 4.0) == pytest.approx(0.25)  # 0 → 1/2 平均 1/4
+    assert livefx.send_dose([[0.0, 1.0], [2.0, 1.0], [2.0, 0.0]], [[0.0, 0.5]], 0.0, 4.0) == pytest.approx(0.25)  # 跳变、返回
 
 
 def test_the_spec_lists_exactly_the_effects_and_parameters_the_code_knows():
