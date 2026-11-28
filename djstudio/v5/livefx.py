@@ -59,6 +59,53 @@ ENGINE_KINDS: dict[str, tuple[str, ...]] = {
 }
 
 
+# ---- 量太小的线
+# 写谱最常见的毛病是效果的量写得太小：谱编得过、回执全 ok，在一首满的曲子上就是听不出来（0.4.9 规范里的套路就是这样）。
+# 这几条线是量出来的（docs/V5_G0.md「效果的量」）：一段满的 groove 上，低于线的写法加进去的东西比音乐低 10 dB 以上
+# （按能量算、按响度表的 K 计权算都是）。程序看不到实际的声音——稀的段落里小的量也听得见——所以只出提示，
+# 场景里写「- 有意：轻效果」就不再提。规范第 8.8 节「量太小的线」那张表和这里由 tests/test_v5_score.py 比对。
+QUIET: dict[str, float] = {
+    "echo": 0.3,      # Echo：送出 × 返回，在开着的这一段里的平均
+    "delay": 0.3,     # Delay：同上
+    "reverb": 0.2,    # Reverb：同上
+    "trans": 0.6,     # Trans：深度
+    "flanger": 0.4,   # Flanger：混合
+    "phaser": 0.4,    # Phaser：混合
+    "noise": 0.25,    # Noise：音量的顶点
+}
+QUIET_FIX = "就是要这么轻的话，在这个场景里写「- 有意：轻效果」"
+
+
+def curve_at(points: list[list[float]], x: float) -> float:
+    """折线 [[拍, 值], …] 在 x 的值：第一个点之前、最后一个点之后保持；同一拍两个点 = 那一拍跳过去。"""
+    prev = points[0]
+    if x <= prev[0]:
+        return prev[1]
+    for pt in points[1:]:
+        if x < pt[0]:
+            return prev[1] + (pt[1] - prev[1]) * (x - prev[0]) / (pt[0] - prev[0])
+        prev = pt
+    return prev[1]
+
+
+def send_dose(send: list[list[float]], wet: list[list[float]], a: float, b: float, n: int = 96) -> float:
+    """发送效果的「量」：送出 × 返回在 [a, b] 上的平均（等分 n 段取中点）。从 0 匀速加到 x 的 ≈ x / 2——
+    量出来也是这样：一小节里「送出 0 → 1/2」和一直「送出 1/4」差不多响，前半段基本听不到。"""
+    if b <= a:
+        return curve_at(send, a) * curve_at(wet, a)
+    return sum(curve_at(send, a + (b - a) * (i + 0.5) / n) * curve_at(wet, a + (b - a) * (i + 0.5) / n) for i in range(n)) / n
+
+
+def quiet_send(kind: str, dose: float) -> tuple[str, str] | None:
+    """发送效果的量在线以下：（提示, 怎么改）。"""
+    if dose >= QUIET[kind] - 1e-9:
+        return None
+    msg = f"这一段平均只送出 {dose:.2g}，在满的段落里大概听不出来（线是 {QUIET[kind]:g}）"
+    if kind == "reverb":
+        return msg, "慢慢加的混响把顶点写到 2/3 左右（「送出 0 → 2/3」）"
+    return msg, "句尾的回声直接写「送出 1/2」，不要从 0 渐变；慢慢加的把顶点写到 1"
+
+
 class ParamError(ValueError):
     pass
 
@@ -140,7 +187,7 @@ def dtext(beats: float) -> str:
 
 def compile_live(c: "Compiled5", p: "Project", err: Callable[..., None], hint: Callable[..., None],
                  where: Callable[..., str], samples: Callable[[str], Any] | None) -> None:
-    from .compile import FX_ZH, _zh_pos, fx_tail_beats
+    from .compile import FX_ZH, _zh_pos, fx_tail_beats, light_ok, quiet_fix
 
     buses: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
     fills: list[dict[str, Any]] = []
@@ -259,6 +306,7 @@ def compile_live(c: "Compiled5", p: "Project", err: Callable[..., None], hint: C
         units: list[dict[str, Any]] = []
         tail = float(f.tail) if f.tail is not None else 0.0
         back: bool | None = None
+        quiet: tuple[str, str] | None = None  # 量在线以下：（提示, 怎么改）
         try:
             if f.kind == "trans":
                 bd = bands(get("频段", "全部") or "")
@@ -266,6 +314,9 @@ def compile_live(c: "Compiled5", p: "Project", err: Callable[..., None], hint: C
                 duty = within("占空", amount(get("占空", "1/2") or ""), 0.05, 0.95)
                 depth = within("深度", amount(get("深度", "1") or ""), 0.0, 1.0)
                 units.append({"kind": "trans", "bands": bd, "p": {"period": per, "duty": duty, "depth": depth}})
+                if depth < QUIET["trans"] - 1e-9:
+                    quiet = (f"深度 {depth:g}：门压得浅，在满的段落里大概听不出来（线是 {QUIET['trans']:g}）",
+                             "深度写 3/4 以上（不写 = 1）")
                 text = f"频段 {bands_text(bd)} · 周期 {dtext(per)} · 开 {duty:g} · 深度 {depth:g}"
             elif f.kind == "roll":
                 bd = bands(get("频段", "全部") or "")
@@ -315,14 +366,17 @@ def compile_live(c: "Compiled5", p: "Project", err: Callable[..., None], hint: C
                 except ValueError as e:
                     raise ParamError(f"音高「{get('音高')}」：写 +12 / -12（半音）") from e
                 fb = within("反馈", amount(get("反馈", "0.7") or ""), 0.0, 0.98)
-                mix = within("混合", amount(get("混合", "1/2") or ""), 0.0, 1.0)
+                mix = within("混合", amount(get("混合", "1/4") or ""), 0.0, 1.0)
                 if f.tail is None:
                     tail = 4.0
                 units.append({"kind": "spiral", "tail": tail,
                               "p": {"beats": beats, "feedback": fb, "mix": mix, "semis": semis, "glide": s1 - s0}})
                 text = f"拍长 {dtext(beats)} · 音高 {semis:+g} 半音 · 反馈 {fb:g} · 混合 {mix:g}"
             elif f.kind == "noise":
-                levels = [within("音量", amount(x), 0.0, 1.0) for x in stages(get("音量", "0 → 1/4") or "")]
+                levels = [within("音量", amount(x), 0.0, 1.0) for x in stages(get("音量", "0 → 1/2") or "")]
+                if max(levels) < QUIET["noise"] - 1e-9:
+                    quiet = (f"音量最多到 {max(levels):g}：这层噪声在满的段落里大概听不出来（线是 {QUIET['noise']:g}）",
+                             "上行的噪声把顶点写到 1/2（不写 = 0 → 1/2）")
                 freqs = [hz(x) for x in stages(get("频率", "400Hz → 8kHz") or "")]
                 if len(freqs) > 2:
                     raise ParamError("频率写一个值，或者「从 → 到」")
@@ -336,6 +390,9 @@ def compile_live(c: "Compiled5", p: "Project", err: Callable[..., None], hint: C
                 fb = within("反馈", amount(get("反馈", "1/2") or ""), 0.0, 0.95 if f.kind == "flanger" else 0.9)
                 mix = within("混合", amount(get("混合", "1/2") or ""), 0.0, 1.0)
                 units.append({"kind": f.kind, "p": {"period": per, "depth": depth, "feedback": fb, "mix": mix}})
+                if mix < QUIET[f.kind] - 1e-9:
+                    quiet = (f"混合 {mix:g}：扫频的声音太少，在满的段落里大概听不出来（线是 {QUIET[f.kind]:g}）",
+                             "混合写 1/2 以上（示例里用 0.7）")
                 text = f"周期 {dtext(per)} · 深度 {depth:g} · 反馈 {fb:g} · 混合 {mix:g}"
             else:  # release
                 how_t = get("方式")
@@ -372,6 +429,8 @@ def compile_live(c: "Compiled5", p: "Project", err: Callable[..., None], hint: C
         except ParamError as e:
             err("fx_param", w, str(e), f.line)
             continue
+        if quiet and not p.legacy and not light_ok(p, f.start):
+            hint("fx_quiet", w, quiet[0], f.line, quiet_fix(p, f.start, quiet[1]))
 
         key = (route, tuple(sorted(f.targets)))
         bus = buses.setdefault(key, {"route": route, "clips": [m.clip.id for m in members], "units": [], "line": f.line})

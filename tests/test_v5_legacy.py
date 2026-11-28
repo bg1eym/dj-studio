@@ -45,6 +45,7 @@ def test_score_template_is_equivalent_after_conversion():
     old, p, new = both(s, infos)
     assert new.ok, [str(i) for i in new.issues]
     assert legacy.check(old, new) == []
+    assert new.fx and "fx_quiet" not in [i.code for i in new.issues]  # 旧谱的效果量是 v4 规范定的：不出「量太小」的提示
     # 结构：一首一个片段，Deck 1 / 2 交替；一段过渡一个场景；A / B 的读法留着
     assert [(k.id, k.deck) for k in p.clips] == [("C1", 1), ("C2", 2), ("C3", 1)]
     assert [sc.no for sc in p.scenes] == [1, 2] and p.scenes[0].roles == {"D1": "出曲", "D2": "进曲"}

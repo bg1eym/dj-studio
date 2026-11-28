@@ -17,7 +17,7 @@ ZH_KIND = {"delay": "Delay", "echo": "Echo", "reverb": "Reverb", "trans": "Trans
            "filter": "Filter", "sample": "采样", "release": "Release"}
 ZH_ROUTE = {"send": "发送", "insert": "插入", "group-insert": "组插入", "master-insert": "总输出"}
 ZH_FX_KEY = {"beats": "拍长", "feedback": "反馈", "pingpong": "乒乓", "decay": "衰减", "bandwidth": "带宽", "damping": "阻尼"}
-ZH_INTENT = {"multi_low": "多低频", "multi_vocal": "两条声线", "multi_mid": "中频叠加"}
+ZH_INTENT = {"multi_low": "多低频", "multi_vocal": "两条声线", "multi_mid": "中频叠加", "fx_light": "轻效果"}
 COLS = (("lo", "LOW"), ("mid", "MID"), ("hi", "HIGH"), ("filter", "Filter"), ("vol", "推子"))
 
 
