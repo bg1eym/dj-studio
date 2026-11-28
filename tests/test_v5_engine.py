@@ -188,6 +188,39 @@ def test_the_sound_engine_limits_by_default(wavs, tmp_path):
     assert 0.9 < np.abs(x).max() <= 0.986 and int((np.abs(x) >= 0.999).sum()) == 0
 
 
+@pytest.mark.skipif(not HAVE_ENGINE, reason="要声音引擎（往外写、声卡回调、主循环是它的）")
+def test_a_slow_reader_does_not_block_the_engine(wavs, tmp_path, monkeypatch):
+    """用户看到「引擎晚了 1500 多次」：Python 这边一慢（被系统压到后台、机器忙），读不动引擎写出来的状态，管道写满，
+    以前堵住的是引擎的主线程——控制步做不了，声卡线程只好自己补，一块算一次「晚了」（实测停 6 秒 = 晚 341 次）。
+    现在往外写走队列 + 专门的线程，状态帧只留最新的一条：这边 4 秒不读，引擎照常走、一次都不晚，回执一条不丢。"""
+    from djstudio.v5.link import open_engine
+
+    monkeypatch.setenv("DJSTUDIO_AUDIO_FAKE", str(tmp_path / "card.wav"))  # 按真实时钟取数据的假声卡：走的是出声时那条路
+    c = compiled(four(0.25), dur=150.0, paths=wavs)
+    e = open_engine(c.library_rows(), speed=1.0, audio=True)
+    try:
+        assert e.name == "mixxx-engine" and e.audio()["on"]
+        e.call({"cmd": "v5.plan", "plan": c.plan})
+        e.call({"cmd": "v5.start", "beat": 0.0})
+        assert e.wait(lambda: (e.status or {}).get("state") == "running" and e.status["beat"] > 2, 30), e.status
+        e.call({"cmd": "v5.perf"})  # 清零
+        beat0, t0 = e.status["beat"], time.monotonic()
+        with e._cv:  # 读的那个线程卡在这把锁上：4 秒不读引擎的输出（一秒二十条状态，管道一秒多就满了）
+            time.sleep(4.0)
+        seen = e.status_at
+        assert e.wait(lambda: e.status_at > seen + 0.2, 10)  # 恢复以后又收到了新的状态
+        st, dt = e.status, time.monotonic() - t0
+        perf = e.call({"cmd": "v5.perf"})
+        rc = [r["id"] for r in e.receipts() if r.get("t") == "rc"]
+    finally:
+        e.close()
+    assert st["state"] == "running" and st["late"] == 0, (st["late"], perf)
+    assert abs((st["beat"] - beat0) - dt * 132 / 60) < 1.5, (st["beat"] - beat0, dt)  # 这 4 秒里音乐照常走（1 倍速，132 BPM）
+    assert perf["status_dropped"] > 20 and perf["underruns"] == 0, perf  # 没读走的旧状态被新的换掉了，没有排成长队
+    assert perf["loop_max_ms"] < 500, perf  # 主循环没有被堵住过
+    assert sorted(set(rc)) == sorted(rc) and {"C1.start", "C2.start", "C3.start", "C4.start"} <= set(rc), rc  # 回执不重、不丢
+
+
 def test_runner_reports_reader_misses_once_in_a_while():
     """引擎报的 misses 涨了，Runner5 记一行日志（最多两秒一行）；没在放、或者引擎不报（模拟器）就不记；重新开始后从 0 数。"""
     from djstudio.v5.runner import Runner5

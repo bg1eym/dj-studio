@@ -38,6 +38,11 @@
   其余的（整首曲子、滚动波形、接下来、运行日志）都在第二屏；按钮（或者直接关掉第二个窗口）合回一屏。往演出画面加新的块时想清楚它归哪一屏
   （`style.css` 的 `.scr-main` / `.scr-second`）；一屏时的版面不许跟着变（`tests/test_v5_frontend.py` 钉着行的排法）。
   两个窗口是同一个页面开两次、各连各的服务器，窗口之间只用 `screens.js` 打招呼，不互相传状态。
+- **别让它变慢**（用户遇到过：整个变慢、演出页写「引擎晚了 1500 多次」，数字在 V5_G0.md）：
+  - 网页：画布上不动的东西不许每帧重画——存成离屏的那一层（`_paintLanes`、`_paintDeckStrip`），每帧只贴图加游标，没变就不画；
+    往演出画面加东西以后量一下每帧的画布调用数（改之前 980，现在 96）。
+  - 服务端：`/api/events` 的状态帧一帧只拼一次、几个窗口共用（`EngineFrames`）；会随 set 变长的东西（回执、日志）不许每帧都发。
+  - 引擎：主线程不许堵在往外写上（`emitLine` 走队列 + 写线程，状态帧只留最新的）；改了主循环 / 输出跑 `test_a_slow_reader_does_not_block_the_engine`。
 - 主线 / 工具、主要的交接由 `djstudio/v5/mainline.py` 按角色分（SCORE_SPEC_V5.md 第 13 节）：只给界面、hot cue、交接说明分类用，不影响声音。
 - v5 的 hot cue 不写在谱里，由 `djstudio/v5/hotcue.py` 按谱算（名字、颜色、取舍 = docs/SET_SPEC.md 第 7 节的那一套，点从片段来）；
   SCORE_SPEC_V5.md 第 12 节的效果名字表由 `tests/test_v5_hotcue.py` 和代码（`hotcue.FX_NAME`）比对。

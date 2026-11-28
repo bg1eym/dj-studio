@@ -66,6 +66,7 @@ class Runner5:
         self.stop_fade_ms = stop_fade_ms
         self.progress = Progress5(set_id=compiled.project.id, n_tracks=len(compiled.clips))
         self.receipts: dict[str, dict[str, Any]] = {}  # 回执编号 → 最近一条
+        self.rc_ver = 0  # 回执变过几回（网页只在它变了的时候重新要整份回执：见 web/app.py 的 /api/events）
         self.actions = actions(compiled)
         self._by_rc = {a["rc"]: a for a in self.actions if a["rc"]}
         self._stop = threading.Event()
@@ -180,11 +181,13 @@ class Runner5:
         pre = self.c.prerun_from(beat)
         self.from_beat = beat
         self.receipts.clear()
+        self.rc_ver += 1
         # 正好落在起点这一拍上的动作（这一拍打的 loop、这一拍停的片段）：引擎是「摆成那样再开始」，不会再执行一遍、
         # 也就没有回执。先记成 restored（起点上已经就位）；引擎真执行了的（这一拍起播的片段）会用自己的回执盖掉
         for a in self.actions:
             if a["rc"] and abs(a["at"] - beat) < 1e-6:
                 self.receipts[a["rc"]] = {"st": "restored", "beat": a["at"], "at": a["at"], "msg": ""}
+                self.rc_ver += 1
         self._seen = self.link.n_events
         self._misses, self._miss_logged = 0, 0.0
         self._call({"cmd": "v5.start", "beat": beat, "prerun": pre})
@@ -245,7 +248,10 @@ class Runner5:
             if state in ("preparing", "prerun"):
                 self._stage("preparing", "装载、摆旋钮" if state == "preparing" else "静音预运行")
             elif state in ("running", "pausing"):
-                self._stage("running", f"{self.pos_text(beat)} {where}".strip(), index=(sc.no - 1) if sc else 0)
+                # 位置只写到小节（一小节变一次）：每变一次就给每个网页窗口推一条进度（带着最近 300 行日志），
+                # 写到拍的话一秒推好几条，而演出时网页上的位置看的是引擎状态，用不着它
+                at_bar = float(int(max(beat, 0.0) // 4) * 4) if beat >= 0 else beat
+                self._stage("running", f"{self.pos_text(at_bar)} {where}".strip(), index=(sc.no - 1) if sc else 0)
             elif state == "paused":
                 self._stage("paused", f"暂停在 {self.pos_text(beat)}")
             elif state == "done":
@@ -273,6 +279,7 @@ class Runner5:
             if m.get("t") == "rc":
                 rid = str(m.get("id"))
                 self.receipts[rid] = {"st": m.get("st"), "beat": m.get("beat"), "at": m.get("at"), "msg": m.get("msg", "")}
+                self.rc_ver += 1
                 a = self._by_rc.get(rid)
                 text = a["text"] if a else rid
                 st = m.get("st")

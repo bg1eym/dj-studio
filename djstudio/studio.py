@@ -281,8 +281,12 @@ class Studio:
                 r["audio"] = audio = fresh
         return audio
 
-    def engine_state(self) -> dict[str, Any]:
-        st5 = self.v5.engine_state()
+    def engine_stamp(self) -> tuple[Any, ...] | None:
+        """v5 的演出：引擎状态变没变的记号（便宜）。别的时候 = None（调用的人照旧整份取）。"""
+        return self.v5.engine_stamp()
+
+    def engine_state(self, receipts: bool = True) -> dict[str, Any]:
+        st5 = self.v5.engine_state(receipts)
         if st5:  # v5 的演出：引擎里的原生调度器报的状态（按名字的 Deck 列表、回执）
             return st5
         r = self._rehearsal
