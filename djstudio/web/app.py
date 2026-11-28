@@ -27,7 +27,8 @@ from ..setfile import SetFile
 from ..studio import Studio, StudioError, mapping_version
 
 ENGINE_PUSH_S = 0.5    # 没有新状态帧时多久推一次（失联、age 这些要更新）
-ENGINE_POLL_S = 0.015  # 多久看一次有没有新状态帧：新帧到了马上推，旋钮 / 电平表别比声音慢太多
+ENGINE_POLL_S = 0.03   # 多久看一次有没有新状态帧（引擎 50 毫秒出一帧）：新帧到了就推，旋钮 / 电平表别比声音慢太多。
+                       # 每个网页连接各看各的，所以别太勤（以前 15 毫秒：一个连接一秒空转六十几回）
 
 STATIC = Path(__file__).parent / "static"
 
@@ -41,6 +42,28 @@ class _NoCacheStatic(StaticFiles):
         resp = super().file_response(*args, **kwargs)
         resp.headers.update(NO_CACHE)
         return resp
+
+
+class EngineFrames:
+    """v5 演出时的引擎状态帧，给所有网页连接共用：同一帧只拼一次、只编一次 JSON（开两个窗口不是两倍的活）。
+    回执一整场越攒越多（每个动作一条）：平时发不带回执的那一份，网页留着上一份；
+    回执变了（或者这个连接是新来的、换了一场）才发带回执的那一份。"""
+
+    def __init__(self, studio: Any) -> None:
+        self.studio = studio
+        self.stamp: Any = None
+        self.json: dict[bool, str] = {}
+
+    def frame(self, stamp: tuple[Any, ...], sent_rc: Any) -> tuple[str, Any]:
+        """stamp：Studio.engine_stamp()（第一项 = 哪一场，第三项 = 回执第几版）；sent_rc：这个连接手上的回执是哪一场的第几版。
+        返回（这一帧的 JSON, 这个连接现在手上的回执版本）。"""
+        rc = (stamp[0], stamp[2])
+        full = rc != sent_rc
+        if stamp != self.stamp:
+            self.stamp, self.json = stamp, {}
+        if full not in self.json:
+            self.json[full] = json.dumps(self.studio.engine_state(receipts=full), default=str)
+        return self.json[full], rc
 
 
 def create_app(studio: Studio) -> FastAPI:
@@ -86,6 +109,8 @@ def create_app(studio: Studio) -> FastAPI:
     def get_state() -> dict[str, Any]:
         return state()
 
+    frames = EngineFrames(studio)
+
     @app.get("/api/events")
     async def events(request: Request) -> StreamingResponse:
         loop = asyncio.get_running_loop()
@@ -104,6 +129,7 @@ def create_app(studio: Studio) -> FastAPI:
                 yield f"event: state\ndata: {json.dumps(state(), ensure_ascii=False, default=str)}\n\n"
                 last_at: Any = None
                 last_push = 0.0
+                sent_rc: Any = None  # 这个连接手上的回执是哪一版
                 while True:
                     if await request.is_disconnected():
                         break
@@ -114,6 +140,14 @@ def create_app(studio: Studio) -> FastAPI:
                         pass
                     # 引擎状态（含旋钮读数）每 100ms 一帧：新帧一到就推（网页混音台靠它动），没有新帧时每 0.5 秒推一次
                     now = time.monotonic()
+                    stamp = studio.engine_stamp()
+                    if stamp is not None:  # v5 的演出：先看便宜的记号，有新帧（或者该报平安了）才拼
+                        if stamp != last_at or now - last_push >= ENGINE_PUSH_S:
+                            last_at, last_push = stamp, now
+                            data, sent_rc = frames.frame(stamp, sent_rc)
+                            yield f"event: engine_state\ndata: {data}\n\n"
+                        continue
+                    sent_rc = None
                     es = studio.engine_state()
                     if es.get("at") != last_at or now - last_push >= ENGINE_PUSH_S:
                         last_at, last_push = es.get("at"), now

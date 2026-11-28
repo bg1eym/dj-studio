@@ -36,6 +36,8 @@
 #ifdef __APPLE__
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #endif
 
 #include <QCoreApplication>
@@ -53,6 +55,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -113,12 +117,92 @@ constexpr int kNumDecks = 4; // v4 的谱只用 deck 1、2（AutoDJ 装载）；
 constexpr int kV4Decks = 2;  // v4 的命令 / 状态里报几台
 
 std::FILE* gOut = stdout;
-QMutex gOutLock;
+
+// 往外写（给 Python 的那条管道）不在调用的线程里做。Python 那边一慢（被系统压到后台、机器忙），管道写满，写的人就被堵住——
+// 以前堵的是引擎的主线程：控制步做不了，声卡线程只好自己补，一块算一次「晚了」（实测：服务端停 6 秒 = 晚 341 次），
+// 装载曲目这些主线程的活也跟着停。现在排进队列，由一个专门的线程写：
+// - 状态帧（一秒二十条，只有最新的有用）还没写出去就又来了新的：换掉旧的，不排队（dropped 数换掉了几条）；
+// - 别的（命令的回复、回执、事件）一条不丢，按顺序写。
+// 队列和写线程不析构（进程是 _Exit 结束的）；结束之前调 drainOut() 把排着的写完。
+class OutQueue {
+  public:
+    void push(std::string line, bool status = false) {
+        {
+            std::lock_guard<std::mutex> lock(m_mx);
+            if (!m_started) {
+                m_started = true;
+                std::thread([this] { run(); }).detach();
+            }
+            if (status && m_statusAt >= m_base) { // 上一条状态还排着：换成新的
+                m_q[static_cast<size_t>(m_statusAt - m_base)] = std::move(line);
+                ++m_dropped;
+            } else {
+                if (status) {
+                    m_statusAt = m_base + static_cast<long long>(m_q.size());
+                }
+                m_q.push_back(std::move(line));
+                m_backlogMax = std::max(m_backlogMax, m_q.size());
+            }
+        }
+        m_cv.notify_one();
+    }
+    // 等排着的都写出去（最多 ms 毫秒：对面不读了就不等了）
+    void drain(int ms) {
+        std::unique_lock<std::mutex> lock(m_mx);
+        m_idle.wait_for(lock, std::chrono::milliseconds(ms), [this] { return m_q.empty() && !m_writing; });
+    }
+    // 读一次清一次：换掉了几条状态、队列最长排到过几条
+    void stats(long long* dropped, long long* backlog) {
+        std::lock_guard<std::mutex> lock(m_mx);
+        *dropped = m_dropped;
+        *backlog = static_cast<long long>(m_backlogMax);
+        m_dropped = 0;
+        m_backlogMax = m_q.size();
+    }
+
+  private:
+    void run() {
+        std::unique_lock<std::mutex> lock(m_mx);
+        for (;;) {
+            m_cv.wait(lock, [this] { return !m_q.empty(); });
+            std::string line = std::move(m_q.front());
+            m_q.pop_front();
+            ++m_base;
+            m_writing = true;
+            lock.unlock();
+            std::fputs(line.c_str(), gOut);
+            std::fputc('\n', gOut);
+            std::fflush(gOut);
+            lock.lock();
+            m_writing = false;
+            if (m_q.empty()) {
+                m_idle.notify_all();
+            }
+        }
+    }
+    std::mutex m_mx;
+    std::condition_variable m_cv, m_idle;
+    std::deque<std::string> m_q;
+    long long m_base = 0;      // 队首是第几条（从进程开始数）
+    long long m_statusAt = -1; // 排着的那条状态是第几条（< m_base = 已经写出去了）
+    long long m_dropped = 0;
+    size_t m_backlogMax = 0;
+    bool m_started = false, m_writing = false;
+};
+OutQueue& outQueue() {
+    static OutQueue* q = new OutQueue;
+    return *q;
+}
 
 void emitLine(const std::string& s) {
-    QMutexLocker lock(&gOutLock);
-    std::fputs(s.c_str(), gOut);
-    std::fputc('\n', gOut);
+    outQueue().push(s);
+}
+// 状态帧：只有最新的有用，对面读得慢的时候不排队
+void emitStatus(const std::string& s) {
+    outQueue().push(s, true);
+}
+void drainOut() {
+    outQueue().drain(2000);
     std::fflush(gOut);
 }
 
@@ -1332,7 +1416,14 @@ class Engine : public djs5::Backend {
             }
             process5(true);
             std::copy(m_out5.begin(), m_out5.end(), out);
+            // 这一块做完了：叫醒主线程，让它马上把下一块的控制步做好（不等它的 1 毫秒定时——系统把定时器拖长的时候也赶得上）
+            m_rendered.fetch_add(1, std::memory_order_relaxed);
+            m_wakeCv.notify_one();
         };
+#ifdef __APPLE__
+        // 主线程（控制步、装载曲目、回命令）按「用户正在用」的优先级排：这个进程没有窗口，不提的话机器一忙就被排到后面去
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         if (wantAudio && speed == 1.0 && !m_audio.open(render, fake)) {
             std::fprintf(stderr, "没有声音：%s\n", m_audio.m_error.toUtf8().constData());
         }
@@ -1353,7 +1444,14 @@ class Engine : public djs5::Backend {
         const qint64 t0 = mixxx::Time::elapsed().toIntegerMillis();
         double heldMs = 0.0; // 不走时钟的墙钟时间（全场暂停、冻结、预运行跑掉的）：不出声时不拿它去追
         qint64 lastWall = 0, lastStatus = -1000;
+        quint64 seenBlocks = 0;
+        auto loopAt = std::chrono::steady_clock::now();
         while (!m_quit && !eof) {
+            { // 主循环这一圈离上一圈多久（v5.perf 里报最长的一次：主线程被卡过多久）
+                const auto now = std::chrono::steady_clock::now();
+                m_loopMaxMs = std::max(m_loopMaxMs, std::chrono::duration<double, std::milli>(now - loopAt).count());
+                loopAt = now;
+            }
             m_audio.followDefault();
             std::deque<std::string> lines;
             {
@@ -1406,9 +1504,14 @@ class Engine : public djs5::Backend {
                 lastStatus = wall;
                 djs5::Json st5 = m_e5->status();
                 st5.set("misses", g_cacheMisses.load() - m_startMisses5); // 这一场里读盘没跟上的次数（每次 = 某台 deck 一块静音）
-                emitLine("@" + st5.dump());
+                emitStatus("@" + st5.dump());
             }
-            QThread::msleep(1);
+            { // 等下一圈：最多 1 毫秒；声卡刚处理完一块就马上醒
+                std::unique_lock<std::mutex> lock(m_wakeMx);
+                m_wakeCv.wait_for(lock, std::chrono::milliseconds(1),
+                        [&] { return m_rendered.load(std::memory_order_relaxed) != seenBlocks; });
+                seenBlocks = m_rendered.load(std::memory_order_relaxed);
+            }
         }
         stopRecord();
         m_audio.close();
@@ -1554,6 +1657,13 @@ class Engine : public djs5::Backend {
             r.set("over", static_cast<long long>(m_perfOver)).set("over_half", static_cast<long long>(m_perfHalf));
             r.set("cache_misses", g_cacheMisses.load() - m_perfMisses0); // 这一段里读盘没跟上几次
             r.set("reader_waits", static_cast<double>(m_warmWaits)); // 不出声时等过读盘几回（等到了，不算没跟上）
+            // 主线程和往外写的情况（「晚了」的原因就在这几个数里）：主循环最长一圈多久；
+            // 紧挨着上一块来的回调（设备一次要好几块，不算晚）；对面读得慢时换掉的状态帧、队列最长排到几条
+            long long dropped = 0, backlog = 0;
+            outQueue().stats(&dropped, &backlog);
+            r.set("loop_max_ms", m_loopMaxMs).set("burst", m_e5->burstSteps());
+            r.set("status_dropped", dropped).set("out_backlog", backlog);
+            m_loopMaxMs = 0.0;
             m_perfMisses0 = g_cacheMisses.load();
             r.set("underruns", static_cast<long long>(m_audio.info()["underruns"].toDouble()));
             m_perfN = m_perfOver = m_perfHalf = 0;
@@ -1821,6 +1931,10 @@ class Engine : public djs5::Backend {
     static constexpr SINT kWarmFrames = 4096; // 每块之前保证读盘已经读好的那一段（4 块；变速、Key Lock 的拉伸器会多读一点）
     std::vector<CSAMPLE> m_warm = std::vector<CSAMPLE>(static_cast<size_t>(kWarmFrames) * 2);
     long m_warmWaits = 0; // 等过读盘几回（v5.perf 里报）
+    double m_loopMaxMs = 0.0; // 主循环最长的一圈（v5.perf 里报，读一次清一次）
+    std::mutex m_wakeMx; // 声卡回调 → 主线程：「这一块做完了」
+    std::condition_variable m_wakeCv;
+    std::atomic<quint64> m_rendered{0};
     // 只给测试用的两个开关：DJSTUDIO_TEST_STARVE_READER=1 连着处理时不让读盘线程（最坏的情况）；
     // DJSTUDIO_TEST_NO_WARM=1 不等读盘（0.4.6 之前的做法）。量出来的数在 docs/V5_G0.md「录成 MP3」
     const bool m_starve = qEnvironmentVariableIntValue("DJSTUDIO_TEST_STARVE_READER") != 0;
@@ -2070,13 +2184,13 @@ int main(int argc, char** argv) {
     const QStringList args = QCoreApplication::arguments();
     if (args.size() >= 3 && args[1] == QLatin1String("--probe")) {
         const int rc = probeFile(args[2]);
-        std::fflush(gOut);
+        drainOut();
         tmp.remove();
         std::_Exit(rc);
     }
     if (args.size() >= 5 && args[1] == QLatin1String("--decode")) {
         const int rc = decodeFile(args[2], args[3], args[4].toInt());
-        std::fflush(gOut);
+        drainOut();
         tmp.remove();
         std::_Exit(rc);
     }
@@ -2084,7 +2198,7 @@ int main(int argc, char** argv) {
     if (args.size() >= 5 && args[1] == QLatin1String("--render")) {
         auto* engine = new Engine(config);
         const int rc = engine->render(args[2], args[3], args[4].toDouble(), args.size() >= 6 ? args[5].toDouble() : 0.0);
-        std::fflush(gOut);
+        drainOut();
         tmp.remove();
         std::_Exit(rc);
     }
@@ -2093,7 +2207,7 @@ int main(int argc, char** argv) {
     if (qEnvironmentVariable("DJSTUDIO_V5") == QLatin1String("1")) {
         auto* engine = new Engine(config);
         const int rc = engine->run5(speed5, qEnvironmentVariable("DJSTUDIO_AUDIO", QStringLiteral("1")) != QLatin1String("0"));
-        std::fflush(gOut);
+        drainOut();
         tmp.remove();
         std::_Exit(rc);
     }
@@ -2111,7 +2225,7 @@ int main(int argc, char** argv) {
     const bool audio = qEnvironmentVariable("DJSTUDIO_AUDIO", QStringLiteral("1")) != QLatin1String("0");
     auto* engine = new Engine(config);
     const int rc = engine->run(mappingPath, QDir(sys), speed, audio);
-    std::fflush(gOut);
+    drainOut();
     tmp.remove();
     // 不逐个析构 Mixxx 的对象（顺序很讲究，退出时也用不着）：直接结束进程
     std::_Exit(rc);

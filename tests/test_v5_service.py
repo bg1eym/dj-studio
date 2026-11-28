@@ -184,6 +184,10 @@ def test_play_stop_resume_and_engine_state(ready):
     decks = es["status"]["decks"]
     assert [d["deck_id"] for d in decks] == [1, 2, 3, 4] and decks[0]["clip_id"] == "C1" and decks[1]["clip_id"] == "C2"
     assert es["receipts"]["C1.start"]["st"] == "ok" and es["receipts"]["C2.start"]["st"] == "ok"
+    # 给网页连接用的省事的那一路：便宜的记号（状态帧的时刻、回执第几版）变了才拼；不带回执的那一份不随 set 变长
+    stamp = studio.engine_stamp()
+    lean = studio.engine_state(receipts=False)
+    assert stamp is not None and stamp[2] == es["rc_ver"] == lean["rc_ver"] >= 2 and "receipts" not in lean and lean["status"]["decks"]
     studio.stop()
     assert wait_stage(studio, ("stopped",)) == "stopped"
     rp = studio.resume_point
@@ -194,6 +198,44 @@ def test_play_stop_resume_and_engine_state(ready):
     log = "\n".join(studio.conductor.progress.log)
     assert "整场放完" in log and "!!" not in log, log
     assert f"从 {rp['label']} 开始" in log
+    done = studio.engine_stamp()  # 放完了这一场还留着（网页停在演出画面上）：记号里的阶段跟着变，换了一场第一项就不一样
+    assert done is not None and done[3] == "done" and done[0] != stamp[0]
+
+
+def test_engine_frames_are_built_once_and_shared_between_windows():
+    """/api/events 的状态帧：同一帧只拼一次、只编一次 JSON，几个窗口共用（两屏不是两倍的活）；
+    回执只在变了的时候带上（新连上的窗口、换了一场也带），平时的帧不随 set 变长。"""
+    import json as js
+
+    from djstudio.web.app import EngineFrames
+
+    class Fake:
+        def __init__(self):
+            self.built = []
+            self.rc = {"C1.start": {"st": "ok"}}
+
+        def engine_state(self, receipts=True):
+            self.built.append(receipts)
+            out = {"v5": True, "status": {"beat": len(self.built)}, "rc_ver": 5}
+            if receipts:
+                out["receipts"] = dict(self.rc)
+            return out
+
+    f = Fake()
+    fr = EngineFrames(f)
+    run = object()
+    a1, sent_a = fr.frame((run, 10.0, 5, "running", False), None)  # 窗口 A 刚连上：带回执
+    b1, sent_b = fr.frame((run, 10.0, 5, "running", False), None)  # 窗口 B 也是：同一帧，不重新拼
+    assert a1 is b1 and "receipts" in js.loads(a1) and f.built == [True] and sent_a == sent_b == (run, 5)
+    a2, sent_a = fr.frame((run, 10.05, 5, "running", False), sent_a)  # 下一帧，回执没变：不带
+    b2, sent_b = fr.frame((run, 10.05, 5, "running", False), sent_b)
+    assert a2 is b2 and "receipts" not in js.loads(a2) and js.loads(a2)["rc_ver"] == 5 and f.built == [True, False]
+    a3, sent_a = fr.frame((run, 10.1, 6, "running", False), sent_a)  # 回执变了：这一帧带上
+    assert "receipts" in js.loads(a3) and sent_a == (run, 6)
+    c3, _ = fr.frame((run, 10.1, 6, "running", False), (run, 6))  # 同一帧里另一个窗口已经有这一版：给它不带回执的
+    assert "receipts" not in js.loads(c3) and f.built == [True, False, True, False]
+    d, sent_d = fr.frame((object(), 10.1, 6, "running", False), sent_a)  # 换了一场（回执版本号碰巧一样）：带上
+    assert "receipts" in js.loads(d)
 
 
 def test_seek_pause_and_takeover_through_the_runner(ready):

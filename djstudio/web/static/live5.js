@@ -31,6 +31,7 @@ const CH_W = 74; // 调音台一个通道的宽（定宽：读数、效果的名
 const LEAD_IN = 8; // 开演前留两小节（装载、摆旋钮）
 const SPAN_S = 7; // 每台 Deck 的滚动波形：播放头两侧各 7 秒（音乐里的时间），四台同一比例
 const STRATEGY = ["作用", "保留", "前景", "LOW", "MID/HIGH"];
+const DECK_H = 68; // 每台 Deck 的滚动波形那一条的高
 const TRACK_H = 72; // 整首曲子那一行的高
 const TRACK_TOP = 16; // 整首波形上面留给字的一条（起播 / 停 / 选用哪一段）；波形最高画到这里
 const TRACK_STRIP = 13; // 波形底边下面的一条（和 Prime 4 的概览一样）：hot cue 的小旗、最底下是播放进度的白线
@@ -436,8 +437,10 @@ function tag(g, text, x, y, color, right = false) {
   g.fillText(text, lx, y);
 }
 
+const pixelRatio = () => Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+
 function sizeCanvas(c, w, h) {
-  const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  const dpr = pixelRatio();
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
     c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); c.style.height = `${h}px`;
   }
@@ -633,6 +636,9 @@ export class Live5View {
       put(this.tracksEl, r.root);
     }
     this.trackImg = new Map(); // 整首波形的底图（素材 + 宽度 → 离屏 canvas），不用每帧重画
+    this._deckGen = (this._deckGen || 0) + 1; // 换了谱 / 换了 Deck：各张图存着的那一层都作废
+    this._strip = null;
+    this._arrSig = "";
 
     this.decksEl.innerHTML = "";
     this.dp = {};
@@ -841,7 +847,7 @@ export class Live5View {
     if (!id || !this.loadTrack) return null;
     if (!this.waves.has(id)) {
       this.waves.set(id, null);
-      this.loadTrack(id).then((wf) => { if (wf && wf.n) { this.waves.set(id, wf); this._kick(true); } }).catch(() => {});
+      this.loadTrack(id).then((wf) => { if (wf && wf.n) { this.waves.set(id, wf); this._deckGen = (this._deckGen || 0) + 1; this._kick(true); } }).catch(() => {});
     }
     return this.waves.get(id);
   }
@@ -1033,6 +1039,7 @@ export class Live5View {
       this.lnH = nEl ? Math.max(out.y, out.full) : out.y;
     }
     this.lnRows = out.rows;
+    this._layGen = (this._layGen || 0) + 1; // 行重新排过了：曲线那张图的静态层要重画
     // 每条旋钮线画在哪：一行一条的（param 那种行），或者叠在格子图上的（HIGH / MID / LOW / 推子共用格子那一块的高）
     this.slots = [];
     for (const r of this.lnRows) {
@@ -1114,7 +1121,12 @@ export class Live5View {
     this._drawnBeat = beat;
     this._drawnB0 = this.b0;
     // 两屏：主屏只有 Set 安排图和曲线，第二屏只有整首曲子和滚动波形（没在这个窗口里的不画）
-    if (this.screen !== "second") { this._drawArr(beat); this._drawLanes(beat); }
+    if (this.screen !== "second") {
+      // Set 安排图一秒最多变十来回（游标走得慢）：隔 80 毫秒看一次要不要重画，鼠标在上面时每帧看
+      const now = performance.now();
+      if (this.arrHover || this._arrSig === "" || now - (this._arrAt || 0) >= 80) { this._arrAt = now; this._drawArr(beat); }
+      this._drawLanes(beat);
+    }
     if (this.screen !== "main") { this._drawTracks(beat); this._drawDecks(beat); }
     const whole = Math.floor(beat);
     if (whole !== this._tickBeat) { this._tickBeat = whole; this._tick(beat); }
@@ -1161,11 +1173,18 @@ export class Live5View {
     if (!w) return;
     const top = ARR.scene + ARR.ho, rowsH = this.decks.length * (ARR.row + ARR.gap), ty = top + rowsH;
     const H = ty + ARR.time;
+    const L = ARR.left, X = (b) => L + (b / len) * (w - L);
+    const cur = sceneAt(ch, beat);
+    // 这张图上游标走得很慢（整套 set 才走一个画面那么宽）：游标没挪一个屏幕像素、底下的时间（秒）没变、亮着的那几块没变，就不重画
+    const dpr = pixelRatio(), hov = this.arrHover;
+    const sig = [w, dpr, this._deckGen, Math.round(X(clamp(beat, 0, len)) * dpr), Math.floor(secAt(ch.tempo, clamp(beat, 0, len))), cur ? cur.no : 0,
+      (ch.handovers || []).filter((x) => beat >= x.start && beat < x.end).map((x) => x.n).join("+"),
+      this.decks.map((d) => (this._deckClipAt(d, beat) || {}).id || "").join(","), hov ? Math.round(hov.x) : ""].join("|");
+    if (sig === this._arrSig) return;
+    this._arrSig = sig;
     const g = sizeCanvas(c, w, H);
     g.clearRect(0, 0, w, H);
     g.textBaseline = "alphabetic";
-    const L = ARR.left, X = (b) => L + (b / len) * (w - L);
-    const cur = sceneAt(ch, beat);
     // 场景
     g.font = "bold 12px sans-serif";
     for (const s of ch.scenes || []) {
@@ -1472,11 +1491,17 @@ export class Live5View {
       if (!r) continue;
       const w = r.canvas.clientWidth, H = TRACK_H;
       if (!w) continue;
+      const clip = (r.clip = this._trackClip(d, beat));
+      const dur = clip ? this._trackDur(clip) : 0;
+      // 播放头在整首波形上走得慢：它没挪一个屏幕像素、还是同一段、鼠标没动，这一行就不重画
+      const dpr = pixelRatio(), on = !!clip && beat >= clip.start && beat < clip.stop;
+      const sig = !clip || !dur ? `-|${w}|${dpr}|${clip ? clip.id : ""}`
+        : [clip.id, w, dpr, this._deckGen, on ? Math.round((srcSec(clip, srcAt(clip, beat)) / dur) * w * dpr) : "", r.hoverX === null ? "" : Math.round(r.hoverX), this.onSeek ? 1 : 0].join("|");
+      if (sig === r._sig) continue;
+      r._sig = sig;
       const g = sizeCanvas(r.canvas, w, H);
       g.clearRect(0, 0, w, H);
       g.textBaseline = "alphabetic";
-      const clip = (r.clip = this._trackClip(d, beat));
-      const dur = clip ? this._trackDur(clip) : 0;
       if (!clip || !dur) {
         setText(r.name, clip ? `${clip.id} ${clip.title}` : "");
         setText(r.bar, clip ? "" : "后面没有片段了");
@@ -1673,13 +1698,9 @@ export class Live5View {
   }
 
   // 每台 Deck 的 EQ / Filter / 推子曲线：和总览同一段全场小节
-  _drawLanes(beat) {
-    const W = this.W, H = this.lnH, ch = this.chart, L = this.ln;
-    if (!W || !this.lnRows) return;
-    const g = sizeCanvas(this.lcanvas, W, H);
-    const ppb = (this._curPpb = this.ppb), b0 = this.b0, bB = b0 + W / ppb;
-    const X = (b) => (b - b0) * ppb;
-    const st = this._status();
+  // 曲线那张图上不动的那一层：这一页的格子、旋钮的线、效果的带子（fxOn：现在开着的那几个画得亮一点）、小节线、交接、场景线
+  _paintLanes(g, W, H, X, b0, bB, fxOn) {
+    const ch = this.chart, L = this.ln, ppb = this.ppb;
     g.clearRect(0, 0, W, H);
     g.textBaseline = "alphabetic";
     for (const r of this.lnRows) {
@@ -1727,7 +1748,7 @@ export class Live5View {
           const x0 = X(f.start), x1 = X(f.end), x2 = X(f.end + (f.tail || 0));
           if (x2 < 0 || x0 > W) continue;
           const y = r.y + 3 + lane * L.band, hh = L.band - 3, k = FXC[fxCat(f)];
-          const on = st && (st.fx || []).some((x) => x.id === f.id && !x.tail && x.on !== false);
+          const on = fxOn.has(f.id);
           g.fillStyle = `rgba(${k.rgb},.16)`;
           g.fillRect(x1, y, x2 - x1, hh);
           g.fillStyle = `rgba(${k.rgb},${on ? 0.66 : 0.38})`;
@@ -1798,32 +1819,61 @@ export class Live5View {
       g.strokeStyle = "rgba(255,255,255,.3)";
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke();
     }
-    const xp = X(beat);
-    this._cursor(g, xp, top, W, H, this.hover);
-    setText(this.lnWhere, `这一页：全场 ${barOf(Math.max(0, b0))}–${barOf(Math.max(0, Math.min(bB, ch.length || bB) - 1e-6))} 小节`);
-    if (this.hover && this.onSeek) { // 点一下从这一小节放
-      const hb = b0 + this.hover.x / ppb;
-      if (hb >= 0 && hb < (ch.length || 0) && this.hover.y < top) drawSeekHover(g, this.hover.x, top, `▶ 从全场第 ${barOf(hb)} 小节放`);
+  }
+
+  _drawLanes(beat) {
+    const W = this.W, H = this.lnH, ch = this.chart, L = this.ln;
+    if (!W || !this.lnRows) return;
+    const ppb = (this._curPpb = this.ppb), b0 = this.b0, bB = b0 + W / ppb;
+    const X = (b) => (b - b0) * ppb;
+    const st = this._status(), top = L.ruler, dpr = pixelRatio();
+    // 这一页上不动的东西画在一张离屏的图上（_paintLanes）：换页、换版面、效果开了 / 关了才重画。每一帧只把它贴上来，
+    // 再画游标和游标上的点；游标连一个屏幕像素都没挪就什么都不画。以前每帧把这一页的几百个格子重画一遍，放的时候最费的就是这里
+    const fxOn = st ? (st.fx || []).filter((x) => !x.tail && x.on !== false).map((x) => x.id) : [];
+    const key = `${this._layGen}|${b0}|${ppb}|${W}|${H}|${dpr}|${fxOn.join(",")}`;
+    if (key !== this._lnKey) {
+      this._lnKey = key;
+      this._lnSig = "";
+      this._lnLayer = this._lnLayer || document.createElement("canvas");
+      this._paintLanes(sizeCanvas(this._lnLayer, W, H), W, H, X, b0, bB, new Set(fxOn));
+      setText(this.lnWhere, `这一页：全场 ${barOf(Math.max(0, b0))}–${barOf(Math.max(0, Math.min(bB, ch.length || bB) - 1e-6))} 小节`);
     }
-    if (xp < -10 || xp > W + 10) return;
+    const xp = X(beat);
     // 游标处的点：空心 = 谱上这一拍的值；实心白边 = 引擎报的实际位置（手动接管 / 没跟上时两个不在一处）
-    for (const sl of this.slots) {
-      const c = this._deckClipAt(sl.deck, beat);
-      const pv = c && laneAt(c, sl.param, beat);
-      if (!pv) continue;
-      const col = sl.color || laneColor(sl.param, sl.deck);
-      const fp = sl.frac(sl.param, pv.v);
-      const ds = this._deckSt(sl.deck), act = ds && ds.clip_id === c.id && ds.human ? ds.human[sl.param] : null;
-      const fa = act ? sl.frac(sl.param, act.v) : null;
-      if (fa !== null && Math.abs(sl.Y(fa) - sl.Y(fp)) > 2.5) {
-        g.strokeStyle = col; g.lineWidth = 1.5;
-        g.beginPath(); g.moveTo(xp, sl.Y(fp)); g.lineTo(xp, sl.Y(fa)); g.stroke();
-        g.beginPath(); g.arc(xp, sl.Y(fp), 3.5, 0, 2 * Math.PI); g.fillStyle = "#12151b"; g.fill(); g.stroke();
+    const dots = [];
+    if (xp >= -10 && xp <= W + 10) {
+      for (const sl of this.slots) {
+        const c = this._deckClipAt(sl.deck, beat);
+        const pv = c && laneAt(c, sl.param, beat);
+        if (!pv) continue;
+        const fp = sl.frac(sl.param, pv.v);
+        const ds = this._deckSt(sl.deck), act = ds && ds.clip_id === c.id && ds.human ? ds.human[sl.param] : null;
+        const fa = act ? sl.frac(sl.param, act.v) : null;
+        dots.push({ col: sl.color || laneColor(sl.param, sl.deck), yp: sl.Y(fp), ya: fa !== null ? sl.Y(fa) : null });
+      }
+    }
+    const hv = this.hover;
+    const sig = `${Math.round(xp * dpr)}|${hv ? `${Math.round(hv.x)},${Math.round(hv.y)},${this.onSeek ? 1 : 0}` : ""}|${dots.map((d) => `${Math.round(d.yp * 2)}:${d.ya === null ? "" : Math.round(d.ya * 2)}`).join(",")}`;
+    if (sig === this._lnSig) return;
+    this._lnSig = sig;
+    const g = sizeCanvas(this.lcanvas, W, H);
+    g.clearRect(0, 0, W, H);
+    g.drawImage(this._lnLayer, 0, 0, W, H);
+    g.textBaseline = "alphabetic";
+    this._cursor(g, xp, top, W, H, hv);
+    if (hv && this.onSeek) { // 点一下从这一小节放
+      const hb = b0 + hv.x / ppb;
+      if (hb >= 0 && hb < (ch.length || 0) && hv.y < top) drawSeekHover(g, hv.x, top, `▶ 从全场第 ${barOf(hb)} 小节放`);
+    }
+    for (const d of dots) {
+      if (d.ya !== null && Math.abs(d.ya - d.yp) > 2.5) {
+        g.strokeStyle = d.col; g.lineWidth = 1.5;
+        g.beginPath(); g.moveTo(xp, d.yp); g.lineTo(xp, d.ya); g.stroke();
+        g.beginPath(); g.arc(xp, d.yp, 3.5, 0, 2 * Math.PI); g.fillStyle = "#12151b"; g.fill(); g.stroke();
         g.lineWidth = 1;
       }
-      const f = fa !== null ? fa : fp;
-      g.beginPath(); g.arc(xp, sl.Y(f), 4, 0, 2 * Math.PI);
-      g.fillStyle = col; g.fill();
+      g.beginPath(); g.arc(xp, d.ya !== null ? d.ya : d.yp, 4, 0, 2 * Math.PI);
+      g.fillStyle = d.col; g.fill();
       g.strokeStyle = "#fff"; g.lineWidth = 1.6; g.stroke(); g.lineWidth = 1;
     }
   }
@@ -1947,8 +1997,22 @@ export class Live5View {
 
   _zoomBeatAt(x, w) {
     if (!this.chart || !w) return null;
-    const arr = this._zb && this._zb.length === Math.round(w) + 2 ? this._zb : this._zoomBeats(this._beatNow(), Math.round(w));
+    const S = this._strip; // 画面上第 x 个像素是全场第几拍：照正在显示的那条图算（和看到的对得上）
+    if (S && S.w === Math.round(w) && S.left !== undefined) return S.arr[clamp(Math.round(S.left + x), 0, S.arr.length - 1)];
+    const arr = this._zoomBeats(this._beatNow(), Math.round(w));
     return arr[clamp(Math.round(x), 0, arr.length - 1)];
+  }
+
+  // 滚动波形里跟着音乐走的东西（波形、小节线、起播 / 停 / loop 的标记、hot cue）画在一条比画面宽两倍的离屏图上，
+  // 每一帧只把它挪一下贴上来、再画播放头；走到这条图的头了（二十几秒一次）、跳走了、波形刚下好，才重画。
+  // 以前每一帧每台 Deck 都把整条波形重算、重画一遍。arr[x] = 这条图第 x 列开头是全场第几拍（和 _zoomBeats 同一个算法：一列 = 固定的一小段时间）
+  _stripBeats(beat, w, SW, at) {
+    const n = SW + 2, dt = SPAN_S / (w / 2);
+    const arr = new Float64Array(n);
+    arr[at] = beat;
+    for (let x = at + 1; x < n; x++) arr[x] = arr[x - 1] + (dt * (tempoAt(this.chart, arr[x - 1]) || 120)) / 60;
+    for (let x = at - 1; x >= 0; x--) arr[x] = arr[x + 1] - (dt * (tempoAt(this.chart, arr[x + 1]) || 120)) / 60;
+    return arr;
   }
 
   _drawDecks(beat) {
@@ -1956,27 +2020,34 @@ export class Live5View {
     if (!first) return;
     const w = first.canvas.clientWidth;
     if (!w) return;
-    const arr = (this._zb = this._zoomBeats(beat, w));
-    const cx = Math.round(w / 2);
-    // 全场拍 → 画面上的 x（arr 是单调的：二分）
-    const XB = (gb) => {
+    const dpr = pixelRatio(), cx = Math.round(w / 2);
+    const SW = Math.max(w + 64, Math.min(3 * w, Math.floor(16000 / dpr))); // 画布有最大宽度：特别宽的窗口这条图就短一点
+    // 全场拍 → 这条图上的 x（arr 是单调的：二分）
+    const find = (arr, gb) => {
       if (gb <= arr[0]) return -1e4;
       if (gb >= arr[arr.length - 1]) return 1e4;
       let lo = 0, hi = arr.length - 1;
       while (hi - lo > 1) { const m = (lo + hi) >> 1; if (arr[m] <= gb) lo = m; else hi = m; }
       return lo + (gb - arr[lo]) / (arr[hi] - arr[lo]);
     };
+    let S = this._strip;
+    let left = S && S.w === w && S.dpr === dpr && S.SW === SW && S.gen === this._deckGen ? find(S.arr, beat) - cx : -1;
+    if (!(left >= 1 && left + w + 2 <= SW)) { // 没有这条图 / 走到头了 / 跳走了：以现在这一拍为准重排一条（画面的左边落在离图头 8 像素的地方）
+      S = this._strip = { w, dpr, SW, gen: this._deckGen, arr: this._stripBeats(beat, w, SW, cx + 8), layers: {} };
+      left = 8;
+    }
+    const L = Math.round(left * dpr); // 贴在整的屏幕像素上（不然线发虚）
+    S.left = L / dpr;
     const bpmNow = tempoAt(this.chart, beat) || 120;
-    for (const d of this.decks) this._drawDeck(this.dp[d], beat, arr, cx, w, XB, bpmNow);
+    for (const d of this.decks) this._drawDeck(this.dp[d], beat, S, L, cx, w, (gb) => find(S.arr, gb), bpmNow);
   }
 
-  _drawDeck(o, beat, arr, cx, w, XB, bpmNow) {
-    const d = o.d, H = 68, top = 15;
-    const g = sizeCanvas(o.canvas, w, H);
+  // 一台 Deck 的那条图：跟着音乐走的那一层（arr、XB 都是这条图自己的坐标）
+  _paintDeckStrip(g, d, arr, w, XB) {
+    const H = DECK_H, top = 15;
     g.clearRect(0, 0, w, H);
     const gA = arr[0], gB = arr[w];
     const clips = (this.deckClips[d] || []).filter((c) => c.stop > gA && c.start < gB);
-    const cur = this._deckClipAt(d, beat);
     const mid = top + (H - top) / 2, amp = (H - top) / 2 - 1;
     for (const c of clips) {
       for (const s of c.segs || []) { // loop 的那一段垫底色
@@ -2058,19 +2129,40 @@ export class Live5View {
       }
       g.font = "10px ui-monospace, Menlo, monospace";
     }
-    // 已播部分压暗；播放头
-    g.fillStyle = "rgba(0,0,0,.28)";
-    g.fillRect(0, top, cx, H - top);
-    g.strokeStyle = "#fff"; g.lineWidth = 2;
-    g.beginPath(); g.moveTo(cx, 0); g.lineTo(cx, H); g.stroke();
-    g.lineWidth = 1;
-    if (!clips.length && !(this.deckClips[d] || []).some((c) => c.start >= beat)) {
-      g.fillStyle = "#666e7d"; g.font = "12px sans-serif";
-      g.fillText("这台 Deck 后面没有片段了", 10, mid + 4);
+  }
+
+  _drawDeck(o, beat, S, L, cx, w, XB, bpmNow) {
+    const d = o.d, H = DECK_H, top = 15, dpr = S.dpr;
+    let layer = S.layers[d];
+    if (!layer) {
+      layer = S.layers[d] = document.createElement("canvas");
+      this._paintDeckStrip(sizeCanvas(layer, S.SW, H), d, S.arr, S.SW, XB);
+      o._sig = "";
     }
-    if (o.hoverX !== null && this.onSeek) {
-      const hb = arr[clamp(Math.round(o.hoverX), 0, w)];
-      if (hb >= 0 && hb < (this.chart.length || 0)) drawSeekHover(g, o.hoverX, H, `▶ 从全场第 ${barOf(hb)} 小节放`);
+    const cur = this._deckClipAt(d, beat);
+    const li = Math.floor(S.left), gA = S.arr[li], gB = S.arr[Math.min(S.arr.length - 1, li + w)];
+    const empty = !(this.deckClips[d] || []).some((c) => (c.stop > gA && c.start < gB) || c.start >= beat); // 画面里没有片段，后面也没有了
+    const sig = `${L}|${o.hoverX === null ? "" : Math.round(o.hoverX)}|${this.onSeek ? 1 : 0}|${empty ? 1 : 0}`;
+    if (sig !== o._sig) {
+      o._sig = sig;
+      const g = sizeCanvas(o.canvas, w, H);
+      g.clearRect(0, 0, w, H);
+      g.drawImage(layer, L, 0, Math.round(w * dpr), Math.round(H * dpr), 0, 0, w, H);
+      const mid = top + (H - top) / 2;
+      // 已播部分压暗；播放头
+      g.fillStyle = "rgba(0,0,0,.28)";
+      g.fillRect(0, top, cx, H - top);
+      g.strokeStyle = "#fff"; g.lineWidth = 2;
+      g.beginPath(); g.moveTo(cx, 0); g.lineTo(cx, H); g.stroke();
+      g.lineWidth = 1;
+      if (empty) {
+        g.fillStyle = "#666e7d"; g.font = "12px sans-serif";
+        g.fillText("这台 Deck 后面没有片段了", 10, mid + 4);
+      }
+      if (o.hoverX !== null && this.onSeek) {
+        const hb = S.arr[clamp(Math.round(S.left + o.hoverX), 0, S.arr.length - 1)];
+        if (hb >= 0 && hb < (this.chart.length || 0)) drawSeekHover(g, o.hoverX, H, `▶ 从全场第 ${barOf(hb)} 小节放`);
+      }
     }
     // 信息条：片段、原曲第几小节、拍、乐句、速度、还剩多久
     const nxt = cur || (this.deckClips[d] || []).find((c) => c.start >= beat) || null;
@@ -2133,6 +2225,7 @@ export class Live5View {
     if (st && st.late > 0) warn.push(`引擎晚了 ${st.late} 次`);
     if (st && st.misses > 0) warn.push(`读盘没跟上 ${st.misses} 次`);
     setText(this.lateEl, warn.join("，"));
+    this.lateEl.title = warn.length ? "引擎晚了：声卡来取下一块声音的时候，引擎的主线程还没把这一块的动作准备好（由声卡线程补做了，一般听不出来）。\n一直在涨 = 这台电脑太忙，引擎被挤到后面去了：关掉别的吃 CPU 的程序；演出画面只留要看的窗口。\n读盘没跟上：某台 Deck 断了一小下（放音乐的盘太慢，或者电脑太忙）" : "";
     setClass(this.lateEl, "l5-late" + (warn.length ? "" : " hidden"));
     this._renderMixer(st);
     this._renderDecks(st);

@@ -32,5 +32,8 @@ app = BUNDLE(coll, name="DJ Studio.app", bundle_identifier="io.github.bg1eym.djs
                  "CFBundleVersion": VERSION,
                  "LSMinimumSystemVersion": "11.0",
                  "LSUIElement": True,  # 没有窗口：打开后在浏览器里用，从网页右上角「退出」
+                 # 没有窗口的应用最容易被系统当成「没人在用」而放慢（App Nap）：服务端一慢，网页上的状态就跟着卡。
+                 # 这个键请系统别这么做——有没有用没在真机上验过（docs/DEVICE_TEST.md 假设表），没用也没有坏处
+                 "LSAppNapIsDisabled": True,
                  "NSHighResolutionCapable": True,
              })

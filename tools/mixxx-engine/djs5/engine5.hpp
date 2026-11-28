@@ -19,6 +19,7 @@
 // 不依赖 Qt / Mixxx：deck 和通道音频经 Backend 接口来（声音引擎里是 Mixxx 的 deck，模拟器里是假 deck）。
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <mutex>
@@ -104,6 +105,7 @@ class Engine5 {
     bool prerunning() const { return m_state == Prerun; }
     long long frame() const { return m_frame; }
     int lateSteps() const { return m_lateSteps; }
+    int burstSteps() const { return m_burstSteps; }
     // 主输出的限幅器（dsp.hpp MasterLimiter）：声音引擎默认开；模拟器默认关（测试里量的是没压过的电平），要测它时用 v5.limiter 打开
     void setLimiter(bool on) {
         std::lock_guard<std::recursive_mutex> lock(m_gate);
@@ -222,7 +224,7 @@ class Engine5 {
         const double g = timed ? beatAtFrame(static_cast<double>(m_frame)) : m_startBeat;
         s.set("beat", g);
         s.set("bpm", m_plan ? m_plan->tempo.bpmAt(g) : 0.0);
-        s.set("late", m_lateSteps);
+        s.set("late", m_lateSteps).set("burst", m_burstSteps);
         Json decks = Json::array();
         for (int d = 1; d <= m_decks; ++d) {
             const DeckRt& rt = m_d[d];
@@ -326,12 +328,19 @@ class Engine5 {
             stepRunning();
         }
     }
-    // 处理一块音频之前调（拿着 gate）：控制步还没跑（主线程卡了一下）就在这里补上。countLate：出声时算一次「晚了」
+    // 处理一块音频之前调（拿着 gate）：控制步还没跑（主线程卡了一下）就在这里补上。countLate：出声时算一次「晚了」。
+    // 紧挨着上一块来的回调不算晚（burst）：设备一次要好几块的时候（蓝牙耳机、设备的缓冲比 512 帧大），
+    // 后面那几块主线程本来就来不及插进来——上一块做完到现在不到 kLateGraceMs，主线程没有机会做
     void preProcess(bool countLate) {
         std::lock_guard<std::recursive_mutex> lock(m_gate);
         if (!(m_stepped && m_steppedFrame == m_frame)) {
             if (countLate && m_plan && (m_state == Running || m_state == Pausing || m_state == Stopping)) {
-                ++m_lateSteps;
+                const double gapMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_renderEnd).count();
+                if (m_renderedOnce && gapMs < kLateGraceMs) {
+                    ++m_burstSteps;
+                } else {
+                    ++m_lateSteps;
+                }
             }
             controlStep();
         }
@@ -607,6 +616,8 @@ class Engine5 {
             --m_overHold;
         }
         m_frame += N;
+        m_renderEnd = std::chrono::steady_clock::now();
+        m_renderedOnce = true;
 
         if (m_state == Pausing && m_master <= 0.0f) {
             m_state = Paused;
@@ -834,6 +845,7 @@ class Engine5 {
         m_masterTarget = 1.0f;
         m_masterStep = masterStep(kGateInMs);
         m_lateSteps = 0;
+        m_burstSteps = 0;
         m_over = 0;
         m_overHold = 0;
         m_limiter.reset();
@@ -1339,6 +1351,10 @@ class Engine5 {
     bool m_limit = false;
     double m_limitLow = 1.0; // 最近（约 300 ms）限幅器压到的最低增益
     int m_lateSteps = 0;
+    int m_burstSteps = 0; // 紧挨着上一块来的回调里补的控制步（不算晚）
+    static constexpr double kLateGraceMs = 3.0;
+    std::chrono::steady_clock::time_point m_renderEnd{};
+    bool m_renderedOnce = false;
     long long m_seq = 0;
     std::vector<std::string> m_out;
 };

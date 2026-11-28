@@ -282,7 +282,10 @@ function connectEvents() {
     if (S.tab === "home") renderHome();
   });
   es.addEventListener("engine_state", (e) => {
-    S.engine = JSON.parse(e.data);
+    const st = JSON.parse(e.data);
+    // v5：回执一整场越攒越多，服务端只在它变了的时候带上（rc_ver）；没带 = 和手上那份一样
+    if (st && st.v5 && st.receipts === undefined) st.receipts = (S.engine && S.engine.v5 && S.engine.set === st.set && S.engine.receipts) || {};
+    S.engine = st;
     updateEngineBadge();
     if (S.tab === "show" || S.tab === "home") updateDecks();
   });

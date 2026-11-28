@@ -436,7 +436,16 @@ class Service5:
             raise StudioError("现在没有在演出")
         return r["runner"]
 
-    def engine_state(self) -> dict[str, Any] | None:
+    def engine_stamp(self) -> tuple[Any, ...] | None:
+        """引擎状态变没变（很便宜，网页连接每隔十几毫秒问一次）：状态帧的时刻、回执变过几回、演出到哪一步。没在演出 = None。"""
+        r = self.run
+        if not r:
+            return None
+        link, runner = r["link"], r["runner"]
+        return (id(runner), link.status_wall, runner.rc_ver, runner.progress.stage, link.closed)  # 第一项、第三项 = 哪一场、回执第几版
+
+    def engine_state(self, receipts: bool = True) -> dict[str, Any] | None:
+        """receipts=False：不带回执（一整场的回执会越攒越多，网页那边留着上一份，rc_ver 变了才重新要）。"""
         r = self.run
         if not r:
             return None
@@ -456,10 +465,13 @@ class Service5:
         if status:
             # 旋钮的实际位置换成谱上的单位（界面不用自己懂增益怎么换钟点位）
             status = {**status, "decks": [{**d, "human": controls_human(d.get("controls") or {})} for d in status.get("decks", [])]}
-        return {"connected": True, "online": link.online(), "v5": True, "version": "v5", "link": link.name,
-                "rehearsal": True, "builtin": True, "speed": r["speed"], "set": r["project"], "from": 0, "track": 0, "bar": 1,
-                "audio": audio, "status": status, "at": round(link.status_wall * 1000 + lat, 1) if link.status_wall else None,
-                "receipts": dict(runner.receipts), "from_beat": runner.from_beat, "stage": runner.progress.stage}
+        out = {"connected": True, "online": link.online(), "v5": True, "version": "v5", "link": link.name,
+               "rehearsal": True, "builtin": True, "speed": r["speed"], "set": r["project"], "from": 0, "track": 0, "bar": 1,
+               "audio": audio, "status": status, "at": round(link.status_wall * 1000 + lat, 1) if link.status_wall else None,
+               "rc_ver": runner.rc_ver, "from_beat": runner.from_beat, "stage": runner.progress.stage}
+        if receipts:
+            out["receipts"] = dict(runner.receipts)
+        return out
 
     # ------------------------------------------------------------ 整场录成 MP3
 
